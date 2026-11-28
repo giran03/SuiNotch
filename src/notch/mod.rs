@@ -68,7 +68,6 @@ const T_CURSOR: usize = 8;
 const T_ZORDER: usize = 9;
 const CURSOR_POLL_MS: u32 = 500;
 
-const LEAVE_DELAY_MS: u32 = 380;
 const ALERT_TIMEOUT: Duration = Duration::from_secs(25);
 const IDLE_MASCOT_S: u32 = 20;
 const LOW_BATTERY: u8 = 20;
@@ -157,6 +156,7 @@ pub struct Notch {
     pub cal_month: (i32, u32),
     pub cal_sel: NaiveDate,
     pub mascot: Mascot,
+    pub glass: crate::glass::host::Host,
     pub idle_mode: bool,
     pub bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
     pub art: Option<(u64, ID2D1Bitmap)>,
@@ -166,6 +166,7 @@ pub struct Notch {
     pub notice: Option<(String, Instant)>,
     /// Monitor of the active window, while the notch follows it.
     pub follow: Option<String>,
+    animating: bool,
     last_frame: Instant,
     pub win: (f32, f32),
 }
@@ -282,6 +283,7 @@ impl Notch {
             cal_month: (today.year(), today.month()),
             cal_sel: today,
             mascot: Mascot::new(),
+            glass: Default::default(),
             idle_mode: false,
             bitmaps: HashMap::new(),
             art: None,
@@ -290,6 +292,7 @@ impl Notch {
             hidden: false,
             notice: None,
             follow: None,
+            animating: false,
             last_frame: Instant::now(),
             win: (0.0, 0.0),
         })
@@ -319,7 +322,7 @@ impl Notch {
     }
 
     /// The first MORPH_SPRINGS change the notch outline or slide pages; the rest are small fades.
-    fn springs(&mut self) -> [&mut Spring; 19] {
+    fn springs(&mut self) -> [&mut Spring; 20] {
         [
             &mut self.w,
             &mut self.h,
@@ -340,6 +343,7 @@ impl Notch {
             &mut self.tip_x,
             &mut self.tip_y,
             &mut self.pill_h,
+            &mut self.glass.lift,
         ]
     }
 }
@@ -542,6 +546,14 @@ pub fn config_changed(app: &mut App, old: &Config) {
         crate::lyrics_prefetch::cancel();
     }
     crate::lyric_filter::reconcile(app);
+    if old.liquid != app.cfg.liquid {
+        // A new live choice is worth another try at the graphics driver.
+        if old.liquid.live != app.cfg.liquid.live {
+            app.notch.glass.retry_live();
+        }
+        crate::glass::host::check_wallpaper(app);
+        crate::glass::host::sync_live(app);
+    }
     if old.sounds != app.cfg.sounds || old.sound_library != app.cfg.sound_library || old.respect_quiet != app.cfg.respect_quiet { sound::stop(); }
     let (r, z) = app.cfg.animation();
     for s in [&mut app.notch.w, &mut app.notch.h] {
@@ -680,6 +692,7 @@ pub fn relocate(app: &mut App) {
     }
     // The new screen may or may not have a full-screen app on it.
     check_fullscreen(app);
+    crate::glass::host::check_wallpaper(app);
     request_frame(app);
 }
 
@@ -703,6 +716,8 @@ pub fn check_fullscreen(app: &mut App) {
         unsafe {
             let _ = ShowWindow(app.notch.hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
         }
+        // A hidden notch captures nothing.
+        crate::glass::host::sync_live(app);
         if !hide {
             ensure_topmost(app);
             request_frame(app);
@@ -744,6 +759,11 @@ fn handle(app: &mut App, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRE
                 T_DEMO => demo_step(app),
                 T_IDLE => on_idle_check(app),
                 T_CURSOR => follow_mouse(app),
+                crate::glass::host::T_LIVE => {
+                    if crate::glass::host::live_tick(app) {
+                        request_frame(app);
+                    }
+                }
                 T_ZORDER => {
                     unsafe { let _ = KillTimer(Some(app.notch.hwnd), T_ZORDER); }
                     ensure_topmost(app);
@@ -776,6 +796,13 @@ fn handle(app: &mut App, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRE
         WM_LBUTTONDBLCLK => {
             let (x, y) = point(lparam, scale, app.notch.gap.value);
             on_double_click(app, x, y);
+            Some(LRESULT(0))
+        }
+        WM_CAPTURECHANGED => {
+            app.notch.pressed = None;
+            app.notch.vol_drag = false;
+            app.notch.seek_drag = None;
+            request_frame(app);
             Some(LRESULT(0))
         }
         WM_CONTEXTMENU => {
@@ -814,7 +841,9 @@ fn handle(app: &mut App, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRE
             Some(LRESULT(1))
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            app.notch.glass.read_system();
             relocate(app);
+            crate::settings::refresh(app);
             accent_changed(app);
             None
         }
@@ -909,14 +938,15 @@ fn on_idle_check(app: &mut App) {
         check_fullscreen(app);
     }
     ensure_topmost(app);
+    // A slideshow or another app may have changed the wallpaper without saying so.
+    if !app.notch.hidden {
+        crate::glass::host::check_wallpaper(app);
+    }
     let idle = sys::idle_seconds();
     let was = app.notch.idle_mode;
     app.notch.idle_mode = idle >= IDLE_MASCOT_S || (was && app.notch.mascot.mood != crate::mascot::Mood::Awake);
-    if was != app.notch.idle_mode || mascot_visible(app) {
+    if was != app.notch.idle_mode {
         request_frame(app);
-    }
-    if app.notch.idle_mode && app.notch.mascot.mood == crate::mascot::Mood::Awake && idle < 2 && was {
-        app.notch.idle_mode = false;
     }
 }
 

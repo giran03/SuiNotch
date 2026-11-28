@@ -50,24 +50,27 @@ pub struct Frame<'a> {
     /// The album's colour, when there is a cover, and the accent.
     pub art: Option<C>,
     pub accent: C,
-    /// A translucent black pill rather than a solid one.
-    pub glass: bool,
+    /// The pill's fill unless its backdrop is tinted; clear when glass is already drawn behind it.
+    pub surface: C,
+    /// The text colour in place of white, on light glass or by the user's choice.
+    pub ink: Option<C>,
 }
 
 impl Frame<'_> {
     fn text_color(&self) -> C {
+        // White is drawn in the canvas's ink; the coloured choices lean towards it.
+        let paper = self.ink.unwrap_or(C::WHITE);
         match self.look.color {
-            TextColor::Album => self.art.map(|c| c.mix(C::WHITE, 0.55)).unwrap_or(C::WHITE),
+            TextColor::Album => self.art.map(|c| c.mix(paper, 0.55)).unwrap_or(C::WHITE),
             TextColor::White => C::WHITE,
-            TextColor::Accent => self.accent.mix(C::WHITE, 0.35),
+            TextColor::Accent => self.accent.mix(paper, 0.35),
         }
     }
 
     fn pill_color(&self) -> C {
         match self.look.backdrop {
             Backdrop::Tint => self.art.unwrap_or(self.accent).mix(C::BLACK, 0.78).a(0.96),
-            _ if self.glass => C(0.05, 0.055, 0.07, 0.9),
-            _ => C::BLACK,
+            _ => self.surface,
         }
     }
 

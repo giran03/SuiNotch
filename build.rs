@@ -7,7 +7,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/suinotch.ico");
     println!("cargo:rerun-if-changed=changelogs");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=src/glass/glass.hlsl");
+    println!("cargo:rerun-if-env-changed=FXC");
     embed_changelog();
+    compile_shaders();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -21,6 +24,32 @@ fn main() {
         // A missing Windows SDK only costs the icon; the app still builds.
         println!("cargo:warning=icon not embedded: {e}");
     }
+}
+
+/// Compiles the glass shader with fxc from the Windows SDK, so the app needs no shader compiler
+/// at run time. Set FXC to override the compiler's path.
+fn compile_shaders() {
+    let out = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).to_path_buf();
+    let fxc = find_fxc().expect("fxc.exe not found: install the Windows 10/11 SDK or set FXC");
+    for (entry, profile) in [("vs_main", "vs_5_0"), ("ps_main", "ps_5_0")] {
+        let status = std::process::Command::new(&fxc)
+            .args(["/nologo", "/O3", "/Qstrip_reflect", "/Qstrip_debug", "/T", profile, "/E", entry, "/Fo"])
+            .arg(out.join(format!("{entry}.cso")))
+            .arg("src/glass/glass.hlsl")
+            .status()
+            .expect("run fxc");
+        assert!(status.success(), "fxc failed for glass.hlsl:{entry}");
+    }
+}
+
+fn find_fxc() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("FXC") {
+        return Some(p.into());
+    }
+    let root = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<_> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).collect();
+    versions.sort();
+    versions.into_iter().rev().map(|v| v.join("x64").join("fxc.exe")).find(|p| p.exists())
 }
 
 /// Bumping the version switches the app to that version's notes; a version without notes

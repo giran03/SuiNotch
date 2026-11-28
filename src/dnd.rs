@@ -27,6 +27,7 @@ fn format(cf: u16) -> FORMATETC {
 pub struct DropTarget {
     hwnd: HWND,
     helper: Option<IDropTargetHelper>,
+    accepting: std::cell::Cell<bool>,
 }
 
 fn accepts(data: &IDataObject) -> bool {
@@ -74,6 +75,7 @@ fn pt(p: &POINTL) -> POINT {
 impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, p: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let ok = data.as_ref().is_some_and(accepts);
+        self.accepting.set(ok);
         let own = app::with(|app| {
             // The notch's own drags (out of the shelf or clipboard) are not offered the shelf.
             if ok && app.cfg.shelf_open_on_drag && !app.notch.own_drag {
@@ -95,7 +97,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
 
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, p: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let own = app::with(|app| app.notch.own_drag).unwrap_or(false);
-        let e = if own { DROPEFFECT_NONE } else { DROPEFFECT_COPY };
+        let e = if self.accepting.get() && !own { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
         unsafe {
             *effect = e;
             if let Some(h) = &self.helper {
@@ -106,6 +108,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
+        self.accepting.set(false);
         app::with(|app| {
             app.notch.drag_over = false;
             notch::request_frame(app);
@@ -119,6 +122,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
     }
 
     fn Drop(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, p: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        self.accepting.set(false);
         let (paths, text) = data.as_ref().map(read).unwrap_or_default();
         let own = app::with(|app| app.notch.own_drag).unwrap_or(false);
         app::with(|app| {
@@ -154,7 +158,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
 pub fn register(hwnd: HWND) {
     unsafe {
         let helper: Option<IDropTargetHelper> = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
-        let target: IDropTarget = DropTarget { hwnd, helper }.into();
+        let target: IDropTarget = DropTarget { hwnd, helper, accepting: std::cell::Cell::new(false) }.into();
         if let Err(e) = RegisterDragDrop(hwnd, &target) {
             crate::log(&format!("drop target unavailable: {e}"));
         }

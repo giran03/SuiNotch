@@ -113,7 +113,11 @@ pub fn start(url: String) {
             cached = false;
             // Sleep until the next refresh, or until the link changes or a refresh is asked for.
             let guard = shared().url.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = shared().wake.wait_timeout_while(guard, REFRESH, |(_, g)| *g == seen);
+            if guard.0.is_empty() {
+                drop(shared().wake.wait_while(guard, |(_, g)| *g == seen));
+            } else {
+                drop(shared().wake.wait_timeout_while(guard, REFRESH, |(_, g)| *g == seen));
+            }
         }
     });
 }

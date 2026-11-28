@@ -108,6 +108,9 @@ pub fn add(app: &App) {
         let _ = Shell_NotifyIconW(NIM_ADD, &d);
         d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+        if !icon.is_invalid() {
+            let _ = DestroyIcon(icon);
+        }
     }
 }
 
@@ -119,6 +122,9 @@ pub fn refresh_icon(app: &App) {
         d.hIcon = icon;
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+            if !icon.is_invalid() {
+                let _ = DestroyIcon(icon);
+            }
         }
     }
 }
@@ -146,7 +152,16 @@ fn show_menu(_app: &App) {
 }
 
 pub fn open_menu(point: POINT) {
-    let Some(state) = app::with(|app| (app.cfg.start_with_windows, app.cfg.mascot, app.cfg.minimal, app.cfg.hide_fullscreen)) else { return };
+    let Some(state) = app::with(|app| {
+        if app.notch.menu_open {
+            return None;
+        }
+        app.notch.menu_open = true;
+        Some((app.cfg.start_with_windows, app.cfg.mascot, app.cfg.minimal, app.cfg.hide_fullscreen))
+    })
+    .flatten() else {
+        return;
+    };
     let item = |id, label, icon, checked, danger| TrayItem { id, label, icon, checked, danger, separator: false };
     let divider = || TrayItem { id: 0, label: "", icon: ' ', checked: false, danger: false, separator: true };
     let items = vec![
@@ -161,6 +176,7 @@ pub fn open_menu(point: POINT) {
         item(ID_EXIT, "Exit", gfx::icon::CLOSE, false, true),
     ];
     crate::notch::context_menu::show_tray(items, point);
+    app::with(|app| app.notch.menu_open = false);
 }
 
 pub fn on_command(app: &mut App, id: u16) {

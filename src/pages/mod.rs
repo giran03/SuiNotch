@@ -324,6 +324,9 @@ fn alt_lines(app: &App, mode: usize) -> &[crate::lrc::Line] {
     }
 }
 
+/// From one right-hand lyric tool to the next.
+const TOOL_STEP: f32 = 24.0;
+
 /// Shown while the pointer is over the lyrics: nudge timing for this song, or look again.
 fn lyrics_tools(cv: &Canvas, app: &mut App, r: R) {
     let shift = app.media.as_ref().map(|m| app.shifts.get(m.info.track_key())).unwrap_or(0);
@@ -343,19 +346,20 @@ fn lyrics_tools(cv: &Canvas, app: &mut App, r: R) {
         let label = ["Aあ", "Ro", "Tr"][mode.min(2)];
         cv.text(label, chip, 10.5, 650, if mode > 0 { C::WHITE } else { DIM }, Align::Center);
     }
-    let w = app.gfx.text_width("Search again", 12.5, 600) + 24.0;
-    let retry = R::new(bar.right() - w - 3.0, bar.y + 3.0, w, bar.h - 6.0);
+    // The panel is too narrow for a text button beside all the others, so the right-hand tools are
+    // icons, laid out from the right edge: search again, wrong lyrics, then keep.
+    let retry_x = bar.right() - 16.0;
     // Lyrics from a service can be marked wrong, and synced ones kept; your own files are yours to edit.
     let from_service = !app.lyric_request.id.is_empty() && app.lyrics_source.is_some_and(|(s, _)| s != crate::lyrics::Source::Local);
     if from_service {
-        icon_button(cv, app, retry.x - 14.0, bar.cy(), 8.0, '\u{E8E0}', Hit::LyricsWrong, C::WHITE);
+        icon_button(cv, app, retry_x - TOOL_STEP, bar.cy(), 8.0, '\u{E8E0}', Hit::LyricsWrong, C::WHITE);
         let keepable = app.cfg.lyrics_cache && app.lyrics_source.is_some_and(|(_, synced)| synced);
         if keepable {
             let (glyph, color) = if app.lyric_request.pinned { ('\u{E840}', C::WHITE) } else { ('\u{E718}', DIM) };
-            icon_button(cv, app, retry.x - 38.0, bar.cy(), 8.0, glyph, Hit::LyricsKeep, color);
+            icon_button(cv, app, retry_x - 2.0 * TOOL_STEP, bar.cy(), 8.0, glyph, Hit::LyricsKeep, color);
         }
     }
-    pill_button(cv, app, retry, "Search again", Hit::LyricsRetry, false);
+    icon_button(cv, app, retry_x, bar.cy(), 8.0, '\u{E72C}', Hit::LyricsRetry, C::WHITE);
 }
 
 // ------------------------------------------------------------------ water
@@ -374,7 +378,7 @@ pub fn water(cv: &mut Canvas, app: &mut App, area: R) {
     let fill = app.notch.water_fill.value.clamp(0.0, 1.05);
     if fill > 0.002 {
         let top = base - dh * fill.min(1.0);
-        cv.push_clip_rrect(R::new(dx - dw, top, dw * 2.0, base - top + 2.0), 0.0, 1.0);
+        cv.push_clip_rect(R::new(dx - dw, top, dw * 2.0, base - top + 2.0));
         mascot::drop_shape(cv, dx, base, dw, dh, blue);
         cv.pop();
         let wave = (app.started.elapsed().as_secs_f32() * 2.0).sin() * 1.5;

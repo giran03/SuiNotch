@@ -65,6 +65,8 @@ pub enum Event {
     Update(crate::update::Status),
     /// The player picked with the Music page switch, to be remembered.
     PlayerPicked(String),
+    /// The wallpaper behind the glass, read on a worker thread.
+    Wallpaper { signature: String, pixels: crate::glass::backdrop::Pixels },
     /// Calendar link refreshed: new events, or an error that keeps the old ones.
     Calendar { events: Option<Vec<crate::ical::CalEvent>>, error: Option<String> },
 }

@@ -157,11 +157,16 @@ thread_local! {
 
 /// Diagnostics: record each distinct item state Windows reports, once per process.
 fn log_new_state(state: u32) {
-    let fresh = SEEN_STATES.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.contains(&state) { false } else { s.push(state); true }
-    });
-    if fresh { crate::log(&format!("menu item state 0x{state:x}")); }
+    #[cfg(debug_assertions)]
+    {
+        let fresh = SEEN_STATES.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.contains(&state) { false } else { s.push(state); true }
+        });
+        if fresh { crate::log(&format!("menu item state 0x{state:x}")); }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = state;
 }
 
 fn paint_row(cv: &Canvas, app: &App, row: &Row, area: R, selected: bool, checked: bool, disabled: bool) {
@@ -230,7 +235,7 @@ const ROW_HEIGHT: f32 = 34.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
 
 const MODES: [(LyricsMode, &str); 5] = [
-    (LyricsMode::Auto, "Auto"),
+    (LyricsMode::Custom, "Custom"),
     (LyricsMode::Outside, "Outside"),
     (LyricsMode::Inside, "Inside"),
     (LyricsMode::Both, "Both"),

@@ -21,3 +21,14 @@ These deferred ideas are routed to 1.0.7 planning; they are not promised release
 The [lyrics fetching plan](plans/lyrics-fetching-plan.md) is implemented in 1.0.4
 except its optional Spotify queue integration. Its opening status records the
 decisions that supersede the original open questions near the end of that plan.
+
+## Building
+
+The glass shader (`src/glass/glass.hlsl`) is compiled at build time with `fxc.exe` from the
+Windows 10/11 SDK. Install the SDK, or set `FXC` to the compiler path.
+
+## Glass checks
+
+`cargo test glass_notch_and_settings -- --ignored` renders the Glass page and every style
+off screen (set `APPDATA` to a folder ending in `sound-test`). `cargo test duplication_fills
+-- --ignored` checks live capture on the graphics card.

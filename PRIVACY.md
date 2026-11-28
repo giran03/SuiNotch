@@ -12,6 +12,8 @@ Song details and playback state come from Windows' own media controls and are on
 
 Imported reminder sounds are copied into the `sounds` folder in `%APPDATA%\SuiNotch`. Sound names, clip boundaries, volume and reminder assignments are saved with your settings. Imports and audio processing stay on your PC. Delete an imported sound in Settings > Sounds to remove its local copy.
 
+With the Liquid Glass style, the notch reads your desktop wallpaper to draw what shows through it. With Settings > Glass > Live capture on (Always by default), it also reads the part of the screen right behind the notch while capturing; choose Off to stop that. That picture is held in memory only: it is never saved or sent anywhere. While it captures, the notch is left out of screenshots and recordings.
+
 ## What leaves your PC
 
 SuiNotch makes only these network requests:

@@ -238,13 +238,12 @@ impl Audio {
 
             let is_sys = control2.IsSystemSoundsSession() == S_OK;
             let pid = control2.GetProcessId().unwrap_or(0);
-            let proc = process_name(pid);
             let matched = if is_sys_target {
                 is_sys
             } else if target_pid != 0 && pid == target_pid {
                 true
             } else {
-                !is_sys && proc.eq_ignore_ascii_case(target_name)
+                !is_sys && process_name(pid).eq_ignore_ascii_case(target_name)
             };
 
             if matched {
@@ -349,9 +348,9 @@ impl Audio {
                 }
                 VolumeTargetId::App { pid, name } => {
                     let sessions = self.find_sessions(*pid, name);
-                    if !sessions.is_empty() {
-                        let (_, muted) = self.get();
-                        for vol in sessions {
+                    if let Some(first) = sessions.first() {
+                        let muted = first.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        for vol in &sessions {
                             let _ = vol.SetMute(!muted, &OWN_VOLUME_CONTEXT);
                         }
                     } else {
@@ -596,9 +595,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // Only the virtual-key code is read, and only to recognise these keys.
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let vk = VIRTUAL_KEY(kb.vkCode as u16);
+        let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
         if vk == VK_CAPITAL {
             events::wake(WM_APP_CAPS);
-        } else if matches!(vk, VK_LWIN | VK_RWIN | VK_SPACE | VK_LSHIFT | VK_RSHIFT | VK_LMENU | VK_RMENU | VK_LCONTROL | VK_RCONTROL)
+        } else if (vk == VK_SPACE && (down(VK_LWIN) || down(VK_RWIN)))
+            || (matches!(vk, VK_LWIN | VK_RWIN) && down(VK_SPACE))
+            || (matches!(vk, VK_LSHIFT | VK_RSHIFT) && (down(VK_MENU) || down(VK_CONTROL)))
+            || (matches!(vk, VK_LMENU | VK_RMENU | VK_LCONTROL | VK_RCONTROL) && down(VK_SHIFT))
         {
             events::wake(WM_APP_LANG);
         }
@@ -621,7 +624,6 @@ pub fn install_hooks() {
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event_proc), 0, 0, flags);
         SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, None, Some(win_event_proc), 0, 0, flags);
-        SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(win_event_proc), 0, 0, flags);
     }
 }
 
@@ -667,7 +669,7 @@ pub fn language_display_name() -> String {
 
 /// True when the foreground app covers the whole monitor (games, videos, slideshows).
 pub fn foreground_is_fullscreen(monitor: &RECT) -> bool {
-    fullscreen_blocker(monitor).is_some()
+    check_fullscreen_blocker(monitor, false).is_some()
 }
 
 /// A window may miss covering the screen by this many pixels and still count as full screen.
@@ -690,6 +692,10 @@ const SHELL_CLASSES: [&str; 9] = [
 /// borderless one is a game or video filling the screen, whether or not it has focus, while a
 /// window with a title bar is just a maximised one.
 pub fn fullscreen_blocker(monitor: &RECT) -> Option<String> {
+    check_fullscreen_blocker(monitor, true)
+}
+
+fn check_fullscreen_blocker(monitor: &RECT, need_name: bool) -> Option<String> {
     unsafe {
         match SHQueryUserNotificationState() {
             Ok(s) if s == QUNS_PRESENTATION_MODE => return Some("Windows is in presentation mode".to_string()),
@@ -699,11 +705,11 @@ pub fn fullscreen_blocker(monitor: &RECT) -> Option<String> {
             _ => {}
         }
     }
-    let mut scan = CoverScan { monitor: *monitor, found: None };
+    let mut scan = CoverScan { monitor: *monitor, need_name, found: None };
     unsafe {
         let _ = EnumWindows(Some(scan_window), LPARAM(&mut scan as *mut _ as isize));
     }
-    scan.found.filter(|w| w.borderless).map(|w| format!("{} ({}) fills the screen", w.exe, w.class))
+    scan.found.filter(|w| w.borderless).map(|w| if need_name { format!("{} ({}) fills the screen", w.exe, w.class) } else { String::new() })
 }
 
 /// Whether the active window sits (by its centre) on this monitor.
@@ -727,6 +733,7 @@ struct Covering {
 
 struct CoverScan {
     monitor: RECT,
+    need_name: bool,
     found: Option<Covering>,
 }
 
@@ -769,7 +776,8 @@ unsafe extern "system" fn scan_window(hwnd: HWND, data: LPARAM) -> BOOL {
     // but it is resizable; games and videos filling the screen are not.
     let maximised_app = IsZoomed(hwnd).as_bool() && style & WS_THICKFRAME.0 != 0;
     let borderless = style & WS_CAPTION.0 != WS_CAPTION.0 && !maximised_app;
-    scan.found = Some(Covering { exe: process_name(pid), class, borderless });
+    let exe = if borderless && scan.need_name { process_name(pid) } else { String::new() };
+    scan.found = Some(Covering { exe, class, borderless });
     false.into()
 }
 
@@ -871,11 +879,15 @@ pub fn copy_text(hwnd: HWND, text: &str) -> bool {
             let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)?;
             let ptr = GlobalLock(mem) as *mut u16;
             if ptr.is_null() {
+                let _ = GlobalFree(Some(mem));
                 return Err(windows::core::Error::from_win32());
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
             let _ = GlobalUnlock(mem);
-            SetClipboardData(13 /* CF_UNICODETEXT */, Some(HANDLE(mem.0)))?;
+            if let Err(e) = SetClipboardData(13 /* CF_UNICODETEXT */, Some(HANDLE(mem.0))) {
+                let _ = GlobalFree(Some(mem));
+                return Err(e);
+            }
             Ok(())
         })()
         .is_ok();

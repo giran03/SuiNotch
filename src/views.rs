@@ -19,9 +19,14 @@ pub fn accent(app: &App) -> C {
     C::hex(app.cfg.accent_rgb())
 }
 
-/// The notch body's fill. Menus share it (opaque) so they always follow the Glass setting.
+/// The notch body's fill when no glass is drawn: the solid style's colour, or the opaque surface
+/// Liquid Glass falls back to.
 pub fn surface(app: &App) -> C {
-    if app.cfg.glass { C(0.05, 0.055, 0.07, 0.88) } else { C::BLACK }
+    if app.cfg.liquid.is_glass() {
+        C::hex(crate::glass::SURFACE_SOLID)
+    } else {
+        crate::glass::optics(app.cfg.liquid.style, true).tint
+    }
 }
 
 pub fn hit(app: &mut App, r: R, h: Hit) {
@@ -78,7 +83,7 @@ pub fn lyrics_mode_glyph(cv: &Canvas, cx: f32, cy: f32, size: f32, color: C, mod
         cv.line(cx - size * 0.6, cy + size * 0.6, cx + size * 0.6, cy - size * 0.6, color, stroke);
         return;
     }
-    if mode == LyricsMode::Auto {
+    if mode == LyricsMode::Custom {
         lyrics_glyph(cv, cx, cy, size, color);
         return;
     }
@@ -115,7 +120,8 @@ pub fn readable_on(bg: C) -> C {
     if lum > 0.62 {
         C(0.04, 0.05, 0.07, 1.0)
     } else {
-        C::WHITE
+        // Not quite pure white: text on a coloured fill stays light when the notch's ink is dark.
+        C(0.998, 0.998, 0.998, 1.0)
     }
 }
 
@@ -144,13 +150,17 @@ pub fn draw_notch(cv: &mut Canvas, app: &mut App) {
     let radius = app.notch.radius.value;
     let raised = app.notch.alert.is_some() || app.notch.hud.is_some();
     let style = app.cfg.style();
+    // How visible the drop shadow is: it belongs to the open notch and to popups.
+    let lifted = if !app.cfg.shadow { 0.0 } else if raised { 0.7 } else if open > 0.02 { open } else { 0.0 };
+    let glass_drawn = prepare_glass(cv, app, body, radius, lifted);
     // A floating notch gets its shadow all round; the others hide its top edge off screen.
     let shadow_top = if style == crate::config::NotchStyle::Floating { -2.0 } else { -20.0 };
-    if app.cfg.shadow && (open > 0.02 || raised) {
-        let a = if raised { 0.7 } else { open };
+    if !glass_drawn && lifted > 0.0 {
+        let own = crate::glass::resolve(&app.cfg.liquid, true, accent(app)).shadow;
+        let strength = own / crate::glass::optics(crate::glass::Style::LiquidGlass, true).shadow;
         for i in 1..=7 {
             let g = i as f32 * 2.6;
-            cv.fill_rrect(R::new(body.x - g * 0.5, shadow_top, body.w + g, body.h - shadow_top + g * 0.9), radius + g, C::BLACK.a(a * 0.045));
+            cv.fill_rrect(R::new(body.x - g * 0.5, shadow_top, body.w + g, body.h - shadow_top + g * 0.9), radius + g, C::BLACK.a(lifted * 0.045 * strength));
         }
     }
     if app.notch.gap.value > 0.5 {
@@ -160,9 +170,19 @@ pub fn draw_notch(cv: &mut Canvas, app: &mut App) {
         cv.fill_rect(R::new(body.x - notch::FLARE, -gap, body.w + 2.0 * notch::FLARE, gap + 1.0), C::BLACK.a(0.006));
     }
     let Some(path) = notch::outline(cv, body, radius, style) else { return };
-    cv.fill_path(&path, surface(app));
-    if app.cfg.glass {
-        cv.stroke_path(&path, C::WHITE.a(0.09), 1.0);
+    if !glass_drawn {
+        cv.fill_path(&path, surface(app));
+        // Solid styles keep a fine edge, except where a docked notch's shoulders meet the screen.
+        // Black stays as plain as the screen's bezel.
+        if style != crate::config::NotchStyle::Docked && app.cfg.liquid.style != crate::glass::Style::Black {
+            cv.ink = app.notch.glass.ink;
+            cv.stroke_path(&path, C::WHITE.a(0.07), 1.0);
+            cv.ink = None;
+        }
+    }
+    if app.cfg.liquid.spotlight && app.notch.hovering {
+        let (x, y) = app.notch.mouse;
+        cv.fill_path_glow(&path, x, y, 1.3 * body.h.min(90.0), accent(app).a(0.24));
     }
     let music_visible = open < 0.5 || app.notch.shown_page() == Page::Music;
     if app.cfg.artwork_glow && app.media.is_some() && !raised && music_visible {
@@ -178,6 +198,7 @@ pub fn draw_notch(cv: &mut Canvas, app: &mut App) {
     // than clipping to the outline.
     cv.push_clip_rect(body);
     hit(app, body, Hit::Body);
+    cv.ink = app.notch.glass.ink;
     if app.notch.alert.is_some() {
         crate::alerts::draw(cv, app, body);
     } else if let Some((h, _)) = app.notch.hud.clone() {
@@ -199,6 +220,8 @@ pub fn draw_notch(cv: &mut Canvas, app: &mut App) {
             cv.pop();
         }
     }
+    // Tooltips and notices bring their own backgrounds, so they keep their own colours.
+    cv.ink = None;
     draw_tooltip(cv, app, body);
     cv.pop();
     // Notices temporarily take the outside lyric slot, independent of lyric visibility.
@@ -357,7 +380,8 @@ fn lyric_frame<'a>(app: &App, look: crate::lyric_style::Look, text: &'a str, sec
         sung_s: crate::lyric_style::sing_ms(&app.lyrics, i) as f32 / 1000.0,
         art: app.art_color,
         accent: accent(app),
-        glass: app.cfg.glass,
+        surface: C::BLACK,
+        ink: app.notch.glass.ink,
     }
 }
 
@@ -484,23 +508,64 @@ pub fn battery_icon(cv: &Canvas, cx: f32, cy: f32, percent: u8, charging: bool, 
 
 // ------------------------------------------------------------------ lyrics pill
 
-/// The current lyric line under the closed notch, in the chosen style (see `lyric_style`).
-fn draw_pill(cv: &mut Canvas, app: &mut App, body: R) {
+/// Where the lyric line under the notch goes, and how far it has faded in; None while it is not shown.
+fn pill_place(app: &App, body: R) -> Option<(R, f32)> {
     let a = app.notch.pill_alpha.value.clamp(0.0, 1.0);
     let look = app.cfg.lyric_look();
-    if a < 0.01 || !look.below_notch() {
-        return;
+    if a < 0.01 || !look.below_notch() || app.notch.notice.is_some() || app.notch.pill_line.is_none() {
+        return None;
     }
+    let h = app.notch.pill_h.value.max(look.one_line_height());
+    let w = app.notch.pill_w.value.max(40.0);
+    Some((R::centered(body.cx(), body.bottom() + 8.0 + h / 2.0 - (1.0 - a) * 8.0, w, h), a))
+}
+
+/// The lyric pill is a second glass capsule when the notch is glass and the pill is not tinted.
+fn pill_is_glass(app: &App) -> bool {
+    let look = app.cfg.lyric_look();
+    app.notch.glass.active(&app.cfg.liquid) && look.has_pill() && look.backdrop != crate::lyric_style::Backdrop::Tint
+}
+
+/// Draws the glass behind the notch and its lyric pill, and picks the text colour for this frame.
+/// False when the notch is to be filled solid.
+fn prepare_glass(cv: &mut Canvas, app: &mut App, body: R, radius: f32, shade: f32) -> bool {
+    use crate::glass::host::{self, Capsule};
+    cv.ink = None;
+    let pill = pill_place(app, body).filter(|_| pill_is_glass(app)).map(|(r, a)| {
+        // It swells out of a short capsule at its centre.
+        let (w, h) = (crate::anim::lerp(r.h, r.w, a), r.h * (0.5 + 0.5 * a));
+        (Capsule { rect: R::centered(r.cx(), r.cy(), w, h), radius: (h / 2.0).min(16.0) }, a)
+    });
+    let scale = app.notch.scale;
+    let (w, h) = ((app.notch.win.0 * scale).ceil() as i32, (app.notch.win.1 * scale).ceil() as i32);
+    host::prepare(app, Capsule { rect: body, radius }, pill, shade, w, h);
+    let gap = app.notch.gap.value.max(0.0);
+    app.notch.glass.paint(cv, gap, scale)
+}
+
+/// The current lyric line under the closed notch, in the chosen style (see `lyric_style`).
+fn draw_pill(cv: &mut Canvas, app: &mut App, body: R) {
+    let Some((r, a)) = pill_place(app, body) else { return };
+    let look = app.cfg.lyric_look();
     let Some(i) = app.notch.pill_line else { return };
     let Some(line) = app.lyrics.get(i).map(|l| l.text.clone()) else { return };
     let second = if app.has_second_line() { app.second_line(i) } else { None };
-    let h = app.notch.pill_h.value.max(look.one_line_height());
-    let w = app.notch.pill_w.value.max(40.0);
-    let r = R::centered(body.cx(), body.bottom() + 8.0 + h / 2.0 - (1.0 - a) * 8.0, w, h);
-    let frame = lyric_frame(app, look, &line, second.as_deref(), i);
+    let mut frame = lyric_frame(app, look, &line, second.as_deref(), i);
+    if pill_is_glass(app) {
+        frame.surface = C::CLEAR;
+    } else {
+        // A solid pill keeps light text, unless it takes the White style's colour.
+        let white = app.cfg.liquid.style == crate::glass::Style::White;
+        frame.ink = app.notch.glass.ink.filter(|_| white && look.has_pill() && look.backdrop != crate::lyric_style::Backdrop::Tint);
+        if frame.ink.is_some() {
+            frame.surface = surface(app);
+        }
+    }
+    cv.ink = frame.ink;
     cv.push_opacity(a * paused_dim(app));
     crate::lyric_draw::draw_under(cv, r, &frame);
     cv.pop();
+    cv.ink = None;
 }
 
 // ------------------------------------------------------------------ expanded
@@ -672,27 +737,18 @@ pub fn select_lyrics_mode(app: &mut App, mode: crate::lyric_style::LyricsMode) {
     let mut cfg = app.cfg.clone();
     cfg.lyrics_pill = mode != LyricsMode::Off;
     match mode {
-        LyricsMode::Auto => {
-            cfg.lyrics_auto_mode = true;
-            cfg.lyrics_preset = cfg.lyrics_selected_preset;
-            crate::lyric_style::apply_preset(&mut cfg);
+        LyricsMode::Custom => {
+            // The look as the user set it in Settings, whatever quick modes changed since.
+            if let Some(look) = cfg.lyrics_custom {
+                look.apply(&mut cfg);
+            }
         }
-        LyricsMode::Outside => {
-            cfg.lyrics_auto_mode = false;
-            cfg.lyrics_place = 0;
-        }
-        LyricsMode::Inside => {
-            cfg.lyrics_auto_mode = false;
-            cfg.lyrics_place = 1;
-        }
-        LyricsMode::Both => {
-            cfg.lyrics_auto_mode = false;
-            cfg.lyrics_place = 2;
-        }
-        LyricsMode::Off => {
-            cfg.lyrics_auto_mode = false;
-        }
+        LyricsMode::Outside => cfg.lyrics_place = 0,
+        LyricsMode::Inside => cfg.lyrics_place = 1,
+        LyricsMode::Both => cfg.lyrics_place = 2,
+        LyricsMode::Off => {}
     }
+    cfg.lyrics_custom_mode = mode == LyricsMode::Custom;
     app.notch.lyrics_view = matches!(cfg.lyrics_place, 1 | 2) && cfg.lyrics_pill;
     app.notch.recent_view &= !app.notch.lyrics_view;
     app.set_config(cfg);

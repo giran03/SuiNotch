@@ -11,6 +11,7 @@ mod dropped;
 mod events;
 mod feed;
 mod gfx;
+mod glass;
 mod ical;
 mod kugou;
 mod lrc;

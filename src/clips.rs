@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 
@@ -143,14 +143,20 @@ impl Clips {
     }
 
     fn push_image(&mut self, dib: &[u8]) -> bool {
-        let Some((w, h, bmp)) = bmp_from_dib(dib) else { return false };
+        let Some((w, h, header)) = bmp_header(dib) else { return false };
         let dir = dir();
         if std::fs::create_dir_all(&dir).is_err() {
             return false;
         }
         self.next += 1;
         let path = dir.join(format!("clip-{}.bmp", self.next));
-        if let Err(e) = std::fs::write(&path, bmp) {
+        let write_result = std::fs::File::create(&path).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&header)?;
+            f.write_all(dib)
+        });
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&path);
             crate::log(&format!("cannot keep a copied image: {e}"));
             return false;
         }
@@ -234,16 +240,16 @@ fn read(hwnd: HWND) -> Option<Captured> {
         }
         let result = (|| {
             let history = format_id(w!("CanIncludeInClipboardHistory"));
-            if let Some(bytes) = data(history) {
+            if let Some(bytes) = data(history, 4, false) {
                 if bytes.len() >= 4 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0 {
                     return None;
                 }
             }
-            if let Some(bytes) = data(CF_UNICODETEXT) {
+            if let Some(bytes) = data(CF_UNICODETEXT, (MAX_TEXT + 1) * 2, false) {
                 let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
                 return Some(Captured::Text(String::from_utf16_lossy(&wide)));
             }
-            data(CF_DIB).filter(|d| d.len() <= MAX_IMAGE_BYTES).map(Captured::Image)
+            data(CF_DIB, MAX_IMAGE_BYTES, true).map(Captured::Image)
         })();
         let _ = CloseClipboard();
         result
@@ -251,24 +257,27 @@ fn read(hwnd: HWND) -> Option<Captured> {
 }
 
 /// Bytes of one clipboard format; the clipboard must be open.
-unsafe fn data(format: u32) -> Option<Vec<u8>> {
+unsafe fn data(format: u32, max_bytes: usize, reject_if_larger: bool) -> Option<Vec<u8>> {
     if IsClipboardFormatAvailable(format).is_err() {
         return None;
     }
     let h = GetClipboardData(format).ok()?;
     let mem = HGLOBAL(h.0);
     let size = GlobalSize(mem);
-    let ptr = GlobalLock(mem) as *const u8;
-    if ptr.is_null() || size == 0 {
+    if size == 0 || (reject_if_larger && size > max_bytes) {
         return None;
     }
-    let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+    let ptr = GlobalLock(mem) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(ptr, size.min(max_bytes)).to_vec();
     let _ = GlobalUnlock(mem);
     Some(bytes)
 }
 
-/// Wraps a packed DIB in a .bmp file header; returns (width, height, file bytes).
-fn bmp_from_dib(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+/// Builds the 14-byte .bmp file header for a packed DIB; returns (width, height, header bytes).
+fn bmp_header(dib: &[u8]) -> Option<(u32, u32, [u8; BMP_HEADER])> {
     let u32_at = |o: usize| dib.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let header = u32_at(0)? as usize;
     if header < 40 || dib.len() <= header {
@@ -283,11 +292,19 @@ fn bmp_from_dib(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let masks = if header == 40 && compression == 3 { 12 } else { 0 };
     let colors = if used > 0 { used } else if bits <= 8 { 1 << bits } else { 0 } as usize;
     let offset = BMP_HEADER + header + masks + colors * 4;
+    let mut out = [0u8; BMP_HEADER];
+    out[0..2].copy_from_slice(b"BM");
+    out[2..6].copy_from_slice(&((BMP_HEADER + dib.len()) as u32).to_le_bytes());
+    out[10..14].copy_from_slice(&(offset as u32).to_le_bytes());
+    Some((w, h, out))
+}
+
+/// Wraps a packed DIB in a .bmp file header; returns (width, height, file bytes).
+#[cfg(test)]
+fn bmp_from_dib(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h, header) = bmp_header(dib)?;
     let mut out = Vec::with_capacity(BMP_HEADER + dib.len());
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&((BMP_HEADER + dib.len()) as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(offset as u32).to_le_bytes());
+    out.extend_from_slice(&header);
     out.extend_from_slice(dib);
     Some((w, h, out))
 }
@@ -312,11 +329,15 @@ fn copy_bmp(hwnd: HWND, path: &Path) -> bool {
             let mem = GlobalAlloc(GMEM_MOVEABLE, dib.len())?;
             let ptr = GlobalLock(mem) as *mut u8;
             if ptr.is_null() {
+                let _ = GlobalFree(Some(mem));
                 return Err(windows::core::Error::from_win32());
             }
             std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
             let _ = GlobalUnlock(mem);
-            SetClipboardData(CF_DIB, Some(HANDLE(mem.0)))?;
+            if let Err(e) = SetClipboardData(CF_DIB, Some(HANDLE(mem.0))) {
+                let _ = GlobalFree(Some(mem));
+                return Err(e);
+            }
             Ok(())
         })()
         .is_ok();

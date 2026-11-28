@@ -21,10 +21,13 @@ pub(super) fn inside_body(app: &App, x: f32, y: f32) -> bool {
 }
 
 pub(super) fn on_mouse_move(app: &mut App, x: f32, y: f32) {
+    let prev_mouse = app.notch.mouse;
     app.notch.mouse = (x, y);
     let inside = inside_body(app, x, y);
+    let mut dirty = false;
     if inside && !app.notch.hovering {
         app.notch.hovering = true;
+        dirty = true;
         unsafe {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -47,20 +50,22 @@ pub(super) fn on_mouse_move(app: &mut App, x: f32, y: f32) {
     let hover = app.notch.hit_at(x, y);
     if hover != app.notch.hover {
         app.notch.hover = hover;
-        request_frame(app);
+        dirty = true;
     }
-    if matches!(hover, Some(Hit::Volume | Hit::VolumeBar)) || app.notch.vol_drag {
-        app.notch.volume_open.set(1.0);
-    } else {
-        app.notch.volume_open.set(0.0);
+    let vol_target = if matches!(hover, Some(Hit::Volume | Hit::VolumeBar)) || app.notch.vol_drag { 1.0 } else { 0.0 };
+    if (app.notch.volume_open.target - vol_target).abs() > 0.01 {
+        app.notch.volume_open.set(vol_target);
+        dirty = true;
     }
     if app.notch.vol_drag {
         set_volume_from(app, x, y);
+        dirty = true;
     }
     if app.notch.seek_drag.is_some() {
         if let Some(r) = views::seek_bar_rect(app) {
             app.notch.seek_drag = Some(((x - r.x) / r.w).clamp(0.0, 1.0));
         }
+        dirty = true;
     }
     if let Some((Hit::ShelfItem(i), px, py)) = app.notch.pressed {
         if (x - px).abs() + (y - py).abs() > 6.0 {
@@ -82,7 +87,18 @@ pub(super) fn on_mouse_move(app: &mut App, x: f32, y: f32) {
             app::defer(Deferred::DragClip(i));
         }
     }
-    request_frame(app);
+    let body = app.notch.body();
+    let bar_was = app.notch.hovering && prev_mouse.1 < 34.0 && (prev_mouse.0 - body.cx()).abs() < 140.0;
+    let bar_now = app.notch.hovering && y < 34.0 && (x - body.cx()).abs() < 140.0;
+    if bar_was != bar_now
+        || (app.cfg.liquid.spotlight && app.notch.hovering && app.notch.glass.active(&app.cfg.liquid))
+        || (app.notch.expanded && app.notch.shown_page() == Page::Music && app.notch.lyrics_view)
+    {
+        dirty = true;
+    }
+    if dirty {
+        request_frame(app);
+    }
 }
 
 pub(super) fn on_mouse_leave(app: &mut App) {
@@ -91,7 +107,7 @@ pub(super) fn on_mouse_leave(app: &mut App) {
     app.notch.volume_open.set(0.0);
     unsafe {
         KillTimer(Some(app.notch.hwnd), T_HOVER).ok();
-        SetTimer(Some(app.notch.hwnd), T_LEAVE, LEAVE_DELAY_MS, None);
+        SetTimer(Some(app.notch.hwnd), T_LEAVE, app.cfg.hover_close_delay_ms().max(1), None);
     }
     request_frame(app);
 }
@@ -103,6 +119,7 @@ pub(super) fn set_volume_from(app: &mut App, x: f32, y: f32) {
 }
 
 pub(super) fn on_button_down(app: &mut App, x: f32, y: f32) {
+    app.notch.glass.press(&app.cfg.liquid, x, y + app.notch.gap.value);
     let hit = app.notch.hit_at(x, y);
     app.notch.pressed = hit.map(|h| (h, x, y));
     unsafe {
@@ -167,7 +184,7 @@ pub(super) fn on_button_up(app: &mut App, x: f32, y: f32) {
     if !app.notch.expanded && hit.is_some_and(|h| h == Hit::Body) && app.notch.alert.is_none() {
         expand(app);
     }
-    if app.notch.page == Page::Todo {
+    if app.notch.expanded && app.notch.page == Page::Todo {
         unsafe {
             let _ = SetForegroundWindow(app.notch.hwnd);
         }
@@ -299,7 +316,8 @@ pub(super) fn on_char(app: &mut App, ch: u16) {
         '\u{16}' => {
             // Ctrl+V
             if let Some(text) = clipboard_text() {
-                let insert: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+                let room = 200usize.saturating_sub(chars.len());
+                let insert: Vec<char> = text.chars().filter(|c| !c.is_control()).take(room).collect();
                 for (k, c) in insert.iter().enumerate() {
                     chars.insert(f.caret + k, *c);
                 }

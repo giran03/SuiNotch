@@ -10,26 +10,32 @@ const QUIET_RECHECK_MS: u64 = 60_000;
 /// Arms one timer for the earliest of: water reminder, task reminder, focus timer end.
 pub fn schedule(app: &mut App) {
     let now = store::now();
-    let mut next: Option<i64> = app.todos.next_due(now);
-    if app.cfg.water_enabled {
-        let c = &app.cfg;
-        if let Some(t) = app.water.next_reminder(now, c.water_start_hour, c.water_end_hour, c.water_interval_min, c.goal_ml) {
-            next = Some(next.map_or(t, |n| n.min(t)));
-        }
-    }
-    let mut ms: u64 = next.map(|t| ((t - now).max(0) as u64) * 1000).unwrap_or(3_600_000);
+    let quiet = app.cfg.respect_quiet && crate::quiet::active();
+    let mut ms: u64 = 3_600_000;
     if let Some(end) = app.pomo.ends_at() {
         ms = ms.min(end.saturating_sub(app.now_ms()));
     }
     if let Some(end) = app.timer.ends_at() {
         ms = ms.min(end.saturating_sub(app.now_ms()));
     }
-    if let Some(t) = next_event_alert(app, now) {
-        ms = ms.min(((t - now).max(0) as u64) * 1000);
-    }
-    if app.cfg.respect_quiet && crate::quiet::active() {
+    if quiet {
         // Reminders held back by Do Not Disturb go out soon after it ends.
         ms = ms.min(QUIET_RECHECK_MS);
+    } else {
+        if let Some(t) = app.todos.next_due(now) {
+            ms = ms.min(((t - now).max(0) as u64) * 1000);
+        }
+        if app.cfg.water_enabled {
+            let c = &app.cfg;
+            if let Some(t) = app.water.next_reminder(now, c.water_start_hour, c.water_end_hour, c.water_interval_min, c.goal_ml) {
+                let wait = ((t - now).max(0) as u64) * 1000;
+                // Do not spin while another alert is visible; wait until it clears or recheck slowly.
+                ms = ms.min(if app.notch.alert.is_some() { wait.max(1_000) } else { wait });
+            }
+        }
+        if let Some(t) = next_event_alert(app, now) {
+            ms = ms.min(((t - now).max(0) as u64) * 1000);
+        }
     }
     // Re-check at least hourly so a new day and sleep/resume are picked up.
     let ms = ms.clamp(50, 3_600_000);
@@ -77,14 +83,17 @@ pub(super) fn on_schedule(app: &mut App) {
             show_alert(app, AlertKind::Event(id));
         }
     }
-    for id in app.todos.due_alerts(now) {
+    let due = app.todos.due_alerts(now);
+    for &id in &due {
         if let Some(t) = app.todos.get_mut(id) {
             t.alerted = true;
         }
-        app.save_todos();
         if app.notch.alert.is_none() {
             show_alert(app, AlertKind::Todo(id));
         }
+    }
+    if !due.is_empty() {
+        app.save_todos();
     }
     if app.cfg.water_enabled && app.notch.alert.is_none() {
         let c = &app.cfg;
@@ -243,9 +252,11 @@ pub(super) fn on_event(app: &mut App, ev: Event) -> bool {
             app.save_config();
             false
         }
+        Event::Wallpaper { signature, pixels } => app.notch.glass.wallpaper_ready(&signature, pixels),
         Event::Calendar { events, error } => {
             if let Some(events) = events {
                 app.calendar = events;
+                app.calendar_alerted.retain(|id| app.calendar.iter().any(|e| e.id == *id));
                 app.calendar_synced = Some(store::now());
                 app.calendar_error.clear();
             }

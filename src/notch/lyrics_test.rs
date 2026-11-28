@@ -100,7 +100,7 @@ fn lyrics_button_cycles_outside_inside_both_off_and_renders_both_together() {
     // Menu choices jump directly to any mode through the same persistence and loaded-result path.
     loaded_result(&mut app, true);
     let retained = app.lyrics.clone();
-    for mode in [LyricsMode::Both, LyricsMode::Outside, LyricsMode::Off, LyricsMode::Inside, LyricsMode::Auto] {
+    for mode in [LyricsMode::Both, LyricsMode::Outside, LyricsMode::Off, LyricsMode::Inside, LyricsMode::Custom] {
         views::select_lyrics_mode(&mut app, mode);
         assert_eq!(app.cfg.lyrics_mode(), mode);
         assert_eq!(crate::config::load_json::<Config>("config.json").lyrics_mode(), mode);
@@ -197,4 +197,72 @@ fn browser_manual_result_survives_toggles(app: &mut App) {
     assert!(app.lyrics.is_empty());
     assert!(!app.lyric_request.manual);
     assert!(!app.lyric_request.started);
+}
+
+#[test]
+#[ignore = "native graphics; requires isolated APPDATA ending in lyrics-toggle-test"]
+fn lyric_tools_never_overlap() {
+    assert!(crate::config::data_dir().parent().unwrap().ends_with("lyrics-toggle-test"));
+    let mut app = tasks::integration::fixture();
+    let output = crate::config::data_dir();
+    std::fs::create_dir_all(&output).unwrap();
+    // Nothing here may capture the real screen.
+    app.cfg.liquid.live = crate::glass::LiveMode::Off;
+    let info = crate::events::MediaInfo { title: "A song".into(), artist: "SuiNotch".into(), app_id: "Spotify.exe".into(), playing: false, position_ms: 2500, duration_ms: 60000, sources: 1, ..Default::default() };
+    app.lyrics_key = info.track_key();
+    app.media = Some(crate::app::Media { info, at: Instant::now() });
+    app.lyrics = vec![crate::lrc::Line { at_ms: 0, text: "A line of the song, as it is sung".into() }];
+    app.lyric_request.id = "song".into();
+    app.notch.page = Page::Music;
+    app.notch.expanded = true;
+    app.notch.lyrics_view = true;
+    // The widest set (romaji chip, wrong and keep buttons), your own files, and no romaji.
+    for (name, source, romaji) in [("service", crate::lyrics::Source::Lrclib, true), ("local", crate::lyrics::Source::Local, true), ("plain", crate::lyrics::Source::Lrclib, false)] {
+        app.lyrics_source = Some((source, true));
+        app.lyrics_romaji = if romaji { app.lyrics.clone() } else { Vec::new() };
+        for scale in [1.0, 1.5, 2.0] {
+            let path = output.join(format!("tools-{name}-{scale}.png"));
+            // A first draw settles the layout; then the pointer rests on the panel to show the tools.
+            render::lyrics_snapshot(&mut app, &path, scale).unwrap();
+            let body = app.notch.body();
+            app.notch.mouse = (body.right() - 150.0, body.h - 40.0);
+            render::lyrics_snapshot(&mut app, &path, scale).unwrap();
+            let tools: Vec<(R, Hit)> = app.notch.hits.iter().copied().filter(|(_, h)| matches!(h, Hit::LyricsEarlier | Hit::LyricsLater | Hit::LyricsAlt | Hit::LyricsKeep | Hit::LyricsWrong | Hit::LyricsRetry)).collect();
+            let expected = 3 + usize::from(romaji) + if source == crate::lyrics::Source::Local { 0 } else { 2 };
+            assert_eq!(tools.len(), expected, "{name}: {tools:?}");
+            for (i, (a, ha)) in tools.iter().enumerate() {
+                for (b, hb) in &tools[i + 1..] {
+                    assert!(a.right() <= b.x || b.right() <= a.x, "{name}: {ha:?} overlaps {hb:?}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+    unsafe { DestroyWindow(app.notch.hwnd).unwrap(); }
+}
+
+#[test]
+#[ignore = "native graphics; requires isolated APPDATA ending in lyrics-toggle-test"]
+fn custom_mode_restores_the_saved_look() {
+    assert!(crate::config::data_dir().parent().unwrap().ends_with("lyrics-toggle-test"));
+    let mut app = tasks::integration::fixture();
+    std::fs::create_dir_all(crate::config::data_dir()).unwrap();
+    app.cfg = app.cfg.clone().sanitized();
+    app.cfg.liquid.live = crate::glass::LiveMode::Off;
+    let mut c = app.cfg.clone();
+    crate::lyric_style::settings_edit(&mut c, |c| c.lyrics_place = 1);
+    crate::lyric_style::settings_edit(&mut c, |c| c.lyrics_color = 2);
+    app.set_config(c);
+    let mine = crate::lyric_style::Choices::of(&app.cfg);
+    for mode in [LyricsMode::Outside, LyricsMode::Both, LyricsMode::Off, LyricsMode::Inside, LyricsMode::Outside] {
+        views::select_lyrics_mode(&mut app, mode);
+        assert_eq!(app.cfg.lyrics_mode(), mode);
+        assert_eq!(app.cfg.lyrics_custom, Some(mine), "quick modes leave the saved look alone");
+    }
+    views::select_lyrics_mode(&mut app, LyricsMode::Custom);
+    assert_eq!(app.cfg.lyrics_mode(), LyricsMode::Custom);
+    assert_eq!(crate::lyric_style::Choices::of(&app.cfg), mine);
+    assert!(app.notch.lyrics_view, "a look that sings in the notch opens the panel");
+    let saved = crate::config::load_json::<Config>("config.json").sanitized();
+    assert_eq!((saved.lyrics_mode(), saved.lyrics_custom), (LyricsMode::Custom, Some(mine)));
+    unsafe { DestroyWindow(app.notch.hwnd).unwrap(); }
 }

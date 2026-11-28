@@ -3,7 +3,7 @@
 //! (60, 120, 144 Hz...) instead of on the coarse 15.6 ms Windows timer tick. When nothing
 //! moves, the thread sleeps and no frames are drawn at all.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ static WAKE: Condvar = Condvar::new();
 /// A frame message is queued and not yet handled; never queue a second one.
 static POSTED: AtomicBool = AtomicBool::new(false);
 static DEVICE: Mutex<String> = Mutex::new(String::new());
+static MONITOR_EPOCH: AtomicU64 = AtomicU64::new(0);
 static FAST: AtomicBool = AtomicBool::new(true);
 
 const FALLBACK_HZ: u32 = 60;
@@ -44,6 +45,7 @@ pub fn start(device: &str) {
 
 pub fn set_monitor(device: &str) {
     *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = device.to_string();
+    MONITOR_EPOCH.fetch_add(1, Ordering::Release);
 }
 
 /// Asks for frames every refresh (`true`) or lets the thread sleep (`false`).
@@ -148,27 +150,35 @@ impl Drop for PreciseTimer {
 fn run_loop() {
     let timer = PreciseTimer::new();
     let mut current = String::new();
+    let mut epoch = u64::MAX;
     let mut output: Option<IDXGIOutput> = None;
+    let mut retry_at: Option<Instant> = None;
     let mut hz = FALLBACK_HZ;
     let mut next_tick = Instant::now();
     loop {
         wait_until_running();
         let device = DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if device != current {
+        let cur_epoch = MONITOR_EPOCH.load(Ordering::Acquire);
+        let should_retry = output.is_none() && !crate::profile::force_timer() && retry_at.is_some_and(|t| Instant::now() >= t);
+        if device != current || cur_epoch != epoch || should_retry {
             output = if crate::profile::force_timer() { None } else { find_output(&device) };
+            retry_at = if output.is_none() { Some(Instant::now() + Duration::from_secs(5)) } else { None };
             hz = refresh_hz(&device);
             if crate::profile::enabled() {
                 crate::log(&format!("ticker: {device} at {hz} Hz, vblank sync {}", if output.is_some() { "on" } else { "off" }));
             }
             current = device;
+            epoch = cur_epoch;
         }
         let target = if FAST.load(Ordering::Relaxed) { MORPH_FPS } else { DETAIL_FPS };
         let every = refresh_divisor(hz, target);
         let synced = output.as_ref().is_some_and(|o| (0..every).all(|_| unsafe { o.WaitForVBlank() }.is_ok()));
         if !synced {
             // No vblank source (Remote Desktop, some VMs, a driver hiccup): keep a fixed schedule
-            // at the refresh period so frames stay evenly spaced.
-            output = None;
+            // at the refresh period so frames stay evenly spaced, and retry vblank later.
+            if output.take().is_some() {
+                retry_at = Some(Instant::now() + Duration::from_secs(5));
+            }
             let period = Duration::from_secs_f64(every as f64 / hz as f64);
             let now = Instant::now();
             next_tick = if next_tick + period < now { now + period } else { next_tick + period };

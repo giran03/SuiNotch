@@ -128,7 +128,8 @@ impl Ui<'_, '_> {
             sung_s: SING_MS as f32 / 1000.0,
             art: None,
             accent,
-            glass: c.glass,
+            surface: if c.liquid.is_glass() { C(0.05, 0.055, 0.07, 0.9) } else { C::BLACK },
+            ink: None,
         };
         // A notch hanging from the top of the stage, with a stand-in cover and the song title.
         let body = R::new(stage.cx() - NOTCH_W / 2.0, stage.y, NOTCH_W, NOTCH_H);
@@ -147,7 +148,9 @@ impl Ui<'_, '_> {
             lyric_draw::draw_under(self.cv, R::centered(stage.cx(), body.bottom() + 8.0 + h / 2.0, w, h), &frame);
         }
         self.cv.pop();
-        // The sample replays, so the page keeps drawing while it is on screen.
-        self.moving = true;
+        // The sample replays while lyrics are enabled in the closed notch.
+        if c.lyrics_pill {
+            self.moving = true;
+        }
     }
 }

@@ -209,6 +209,7 @@ const RETRY_PAUSE_MAX: Duration = Duration::from_secs(8);
 
 /// Songs already asked NetEase for romaji, translations and word timing this run, and whether word
 /// timing was asked for, so a song that has none is not asked again.
+const MAX_EXTRAS_ASKED: usize = 500;
 static EXTRAS_ASKED: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
 
 /// Invalidates pending searches for the song playing and prevents their further requests.
@@ -330,7 +331,14 @@ fn with_extras(key: u64, info: &MediaInfo, mut found: Found, opts: Options) -> F
     }
     // Counted as asked only when the services answered: a failure or a skip may be asked again.
     if lyrics_net::live() && !lyrics_net::any_failed() {
-        EXTRAS_ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((key, opts.words));
+        let mut asked = EXTRAS_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = (key, opts.words);
+        if !asked.contains(&entry) {
+            if asked.len() >= MAX_EXTRAS_ASKED {
+                asked.remove(0);
+            }
+            asked.push(entry);
+        }
     }
     if merged && opts.cache && lyrics_net::live() {
         lyrics_cache::store(key, info.duration_ms, &found);

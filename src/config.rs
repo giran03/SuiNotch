@@ -47,6 +47,7 @@ pub struct Config {
     pub display_follow_mouse: bool,
     pub expand_on_hover: bool,
     pub hover_delay: usize,
+    pub hover_close_delay: usize,
     // Appearance
     pub accent: usize,
     /// Use the accent colour chosen in Windows instead of one of ours.
@@ -60,7 +61,8 @@ pub struct Config {
     pub shadow: bool,
     pub artwork_glow: bool,
     pub clock_format: usize,
-    pub glass: bool,
+    /// The notch's surface: style, glass optics and glass effects.
+    pub liquid: crate::glass::Settings,
     // Music and lyrics
     /// Per-player lyric lookup; absent non-browser sources default to Automatic.
     pub lyrics_sources: std::collections::BTreeMap<String, crate::lyric_filter::Policy>,
@@ -85,12 +87,12 @@ pub struct Config {
     /// Which preset the choices below add up to (`lyric_style::PRESET_LABELS`); worked out on load, never written.
     #[serde(skip)]
     pub lyrics_preset: usize,
-    /// Last preset explicitly chosen in settings or applied via Auto lyrics mode.
-    #[serde(default)]
-    pub lyrics_selected_preset: usize,
-    /// Whether lyrics selection is currently tracking the preset on the settings in Auto mode.
-    #[serde(default)]
-    pub lyrics_auto_mode: bool,
+    /// The lyric look the user set in Settings, kept for the Custom lyrics mode while the quick
+    /// modes change the choices below.
+    pub lyrics_custom: Option<crate::lyric_style::Choices>,
+    /// Whether the Custom lyrics mode is on. Auto, in earlier versions, reads as Custom.
+    #[serde(alias = "lyrics_auto_mode")]
+    pub lyrics_custom_mode: bool,
     // How the current line looks while the notch is closed; each is an index into the labels in `lyric_style`.
     pub lyrics_place: usize,
     pub lyrics_backdrop: usize,
@@ -183,6 +185,7 @@ impl Default for Config {
             display_follow_mouse: false,
             expand_on_hover: true,
             hover_delay: 1,
+            hover_close_delay: 1,
             accent: 0,
             accent_follow_system: true,
             roundness: 1,
@@ -192,7 +195,7 @@ impl Default for Config {
             shadow: true,
             artwork_glow: true,
             clock_format: 0,
-            glass: false,
+            liquid: Default::default(),
             lyrics_sources: Default::default(),
             lyrics_auto: false,
             lyrics_pill: true,
@@ -203,8 +206,8 @@ impl Default for Config {
             lyrics_retries: 5,
             lyrics_style: None,
             lyrics_preset: 0,
-            lyrics_selected_preset: 0,
-            lyrics_auto_mode: false,
+            lyrics_custom: None,
+            lyrics_custom_mode: false,
             lyrics_place: 0,
             lyrics_backdrop: 0,
             lyrics_highlight: 0,
@@ -280,6 +283,8 @@ pub enum NotchStyle {
 
 pub const HOVER_DELAYS_MS: [u32; 3] = [0, 150, 400];
 pub const HOVER_DELAY_LABELS: [&str; 3] = ["Instant", "Short", "Relaxed"];
+pub const HOVER_CLOSE_DELAYS_MS: [u32; 4] = [0, 150, 380, 900];
+pub const HOVER_CLOSE_DELAY_LABELS: [&str; 4] = ["Instant", "Short", "Normal", "Long"];
 pub const ROUNDNESS: [f32; 3] = [0.6, 1.0, 1.45];
 pub const ROUNDNESS_LABELS: [&str; 3] = ["Soft", "Round", "Pebble"];
 /// (response seconds, damping ratio) per animation style.
@@ -295,6 +300,9 @@ pub const HUD_STYLE_LABELS: [&str; 2] = ["Compact", "Wide"];
 impl Config {
     pub fn hover_delay_ms(&self) -> u32 {
         HOVER_DELAYS_MS[self.hover_delay.min(2)]
+    }
+    pub fn hover_close_delay_ms(&self) -> u32 {
+        HOVER_CLOSE_DELAYS_MS[self.hover_close_delay.min(HOVER_CLOSE_DELAYS_MS.len() - 1)]
     }
     pub fn accent_rgb(&self) -> u32 {
         let own = ACCENTS[self.accent.min(ACCENTS.len() - 1)];
@@ -353,6 +361,9 @@ impl Config {
     /// Clamps values that came from disk into the ranges the UI offers.
     pub fn sanitized(mut self) -> Self {
         self.sound_library.sanitize();
+        self.liquid.sanitize();
+        self.hover_delay = self.hover_delay.min(HOVER_DELAYS_MS.len() - 1);
+        self.hover_close_delay = self.hover_close_delay.min(HOVER_CLOSE_DELAYS_MS.len() - 1);
         self.focus_min = self.focus_min.clamp(5, 120);
         self.short_break_min = self.short_break_min.clamp(1, 30);
         self.long_break_min = self.long_break_min.clamp(5, 60);
@@ -510,5 +521,27 @@ mod tests {
         assert_eq!(c.size_scale(3840.0), 1.3);
         let fixed = Config { size: 4, ..Config::default() };
         assert_eq!(fixed.size_scale(3840.0), 1.5);
+    }
+
+    #[test]
+    fn hover_close_delay_defaults_to_short_and_clamps() {
+        let def = Config::default();
+        assert_eq!(def.hover_close_delay, 1);
+        assert_eq!(def.hover_close_delay_ms(), 150);
+
+        let partial: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(partial.hover_close_delay_ms(), 150);
+
+        let expected = [0, 150, 380, 900];
+        for (i, ms) in expected.iter().enumerate() {
+            let c = Config { hover_close_delay: i, ..Config::default() };
+            assert_eq!(c.hover_close_delay_ms(), *ms);
+        }
+
+        let oob = Config { hover_close_delay: 99, hover_delay: 99, ..Config::default() };
+        assert_eq!(oob.hover_close_delay_ms(), 900);
+        let sanitized = oob.sanitized();
+        assert_eq!(sanitized.hover_close_delay, HOVER_CLOSE_DELAYS_MS.len() - 1);
+        assert_eq!(sanitized.hover_delay, HOVER_DELAYS_MS.len() - 1);
     }
 }

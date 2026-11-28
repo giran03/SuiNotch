@@ -74,9 +74,23 @@ impl Surface {
     }
 }
 
+impl Drop for Surface {
+    fn drop(&mut self) {
+        if !self.dc.is_invalid() {
+            unsafe {
+                SelectObject(self.dc, self.old);
+                let _ = DeleteObject(self.bmp.into());
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
 /// Draws on the next vertical blank. Many requests within one refresh become one frame.
 pub fn request_frame(app: &mut App) {
-    app.notch.last_frame = app.notch.last_frame.min(Instant::now());
+    if !app.notch.animating {
+        app.notch.last_frame = Instant::now().checked_sub(Duration::from_millis(16)).unwrap_or_else(Instant::now);
+    }
     crate::ticker::animate(true);
 }
 
@@ -120,9 +134,45 @@ pub(super) fn task_snapshot(app: &mut App, path: &std::path::Path, scale: f32) -
     surface.save_png(&gfx, path, pw, ph)
 }
 
+/// The notch alone, with its shape at rest, drawn off screen.
+#[cfg(test)]
+pub fn glass_snapshot(app: &mut App, path: &std::path::Path, scale: f32) -> Result<()> {
+    let (w, h, radius) = target_shape(app);
+    app.notch.scale = scale;
+    let gap = app.cfg.gap_px();
+    let n = &mut app.notch;
+    n.w.snap(w);
+    n.h.snap(h);
+    n.radius.snap(radius);
+    n.gap.snap(gap);
+    n.open.snap(if n.expanded { 1.0 } else { 0.0 });
+    let at = visible_pages(app).iter().position(|p| *p == app.notch.page).unwrap_or(0) as f32;
+    app.notch.page_pos.snap(at);
+    app.notch.win = (w + 2.0 * (FLARE + SHADOW), gap + h + SHADOW);
+    let (pw, ph) = ((app.notch.win.0 * scale).ceil() as i32, (app.notch.win.1 * scale).ceil() as i32);
+    let mut surface = Surface::empty();
+    surface.ensure(pw, ph);
+    let rt = gfx::dc_render_target(&app.gfx)?;
+    unsafe {
+        rt.BindDC(surface.dc, &RECT { left: 0, top: 0, right: pw, bottom: ph })?;
+        rt.SetDpi(96.0 * scale, 96.0 * scale);
+        rt.BeginDraw();
+    }
+    let gfx = app.gfx.clone();
+    let mut cv = Canvas::new(&gfx, rt.cast()?)?;
+    cv.clear(C::hex(0x6B7280));
+    app.notch.hits.clear();
+    cv.translate(0.0, gap);
+    app.notch.glass.forget_target();
+    views::draw_notch(&mut cv, app);
+    unsafe { rt.EndDraw(None, None)? };
+    app.notch.glass.forget_target();
+    surface.save_png(&gfx, path, pw, ph)
+}
+
 /// Full off-screen notch including the floating lyric pill, for layout checks without desktop input.
 #[cfg(test)]
-pub(super) fn lyrics_snapshot(app: &mut App, path: &std::path::Path, scale: f32) -> Result<()> {
+pub fn lyrics_snapshot(app: &mut App, path: &std::path::Path, scale: f32) -> Result<()> {
     update_pill(app);
     let (w, h, radius) = target_shape(app);
     let look = app.cfg.lyric_look();
@@ -154,6 +204,14 @@ pub(super) fn lyrics_snapshot(app: &mut App, path: &std::path::Path, scale: f32)
 }
 
 pub(super) fn frame(app: &mut App) {
+    if app.notch.hidden {
+        app.notch.animating = false;
+        crate::ticker::animate(false);
+        unsafe {
+            let _ = KillTimer(Some(app.notch.hwnd), T_FRAME);
+        }
+        return;
+    }
     crate::profile::count("frame");
     let now = Instant::now();
     let dt = (now - app.notch.last_frame).as_secs_f32().min(0.05);
@@ -166,6 +224,7 @@ pub(super) fn frame(app: &mut App) {
     n.h.set(th);
     n.radius.set(tr);
     n.gap.set(app.cfg.gap_px());
+    n.glass.set_hover(&app.cfg.liquid, n.hovering);
     n.open.set(if (n.expanded || n.drag_over) && n.alert.is_none() && n.hud.is_none() { 1.0 } else { 0.0 });
     let shown = app.notch.shown_page();
     let idx = visible_pages(app).iter().position(|p| *p == shown).unwrap_or(0) as f32;
@@ -181,6 +240,7 @@ pub(super) fn frame(app: &mut App) {
         moving |= m;
         morphing |= m && i < MORPH_SPRINGS;
     }
+    moving |= app.notch.glass.animating();
     let idle_s = sys::idle_seconds();
     let mascot_visible = mascot_visible(app) || sui_reacting(app);
     if mascot_visible {
@@ -192,13 +252,14 @@ pub(super) fn frame(app: &mut App) {
     }
 
     let mut cost = (0.0, 0.0);
-    if !app.notch.hidden {
-        match render(app) {
-            Ok(c) => cost = c,
-            Err(e) => {
-                crate::log(&format!("render failed: {e}"));
-                app.notch.rt = None;
-            }
+    match render(app) {
+        Ok(c) => cost = c,
+        Err(e) => {
+            crate::log(&format!("render failed: {e}"));
+            app.notch.rt = None;
+            app.notch.art = None;
+            app.notch.bitmaps.clear();
+            app.notch.glass.forget_target();
         }
     }
     if moving {
@@ -209,7 +270,8 @@ pub(super) fn frame(app: &mut App) {
 
     // While moving, the vblank ticker drives frames; otherwise one timer waits for the next change.
     // Shape changes get the full frame rate; small fades and drags are smooth enough at 60 fps.
-    let animating = moving || app.notch.pressed.is_some();
+    let animating = moving;
+    app.notch.animating = animating;
     crate::ticker::animate(animating);
     crate::ticker::set_fast(morphing);
     unsafe {
@@ -302,14 +364,16 @@ pub(super) fn next_frame_ms(app: &App, eq: bool, mascot: bool) -> u64 {
     }
     if app.pomo.is_running() {
         let ms_left = app.pomo.remaining(app.now_ms());
-        next = next.min(if n.expanded { 200 } else { (ms_left % 1000).max(16) });
+        let rem = ms_left % 1000;
+        next = next.min(if n.expanded && n.shown_page() == Page::Timer { 200 } else { (if rem == 0 { 1000 } else { rem }).max(16) });
         if !n.expanded && sui_napping(app) {
             next = next.min(80);
         }
     }
     if app.timer.is_running() {
         let ms_left = app.timer.remaining(app.now_ms());
-        next = next.min(if n.expanded { 200 } else { (ms_left % 1000).max(16) });
+        let rem = ms_left % 1000;
+        next = next.min(if n.expanded && n.shown_page() == Page::Timer { 200 } else { (if rem == 0 { 1000 } else { rem }).max(16) });
     }
     if app.stopwatch.is_running() {
         let ms = app.stopwatch.elapsed(app.now_ms());
@@ -436,6 +500,13 @@ pub(super) fn update_pill(app: &mut App) {
     }
 }
 
+/// The largest the notch's window gets at this scale, in pixels.
+pub fn max_window_px(scale: f32) -> (i32, i32) {
+    let w = (MAX_NOTCH_W + 2.0 * (FLARE + SHADOW)) * scale;
+    let h = (MAX_NOTCH_H + crate::config::MAX_NOTCH_GAP as f32 + SHADOW + crate::lyric_style::ROOM_MAX) * scale;
+    (w.ceil() as i32, h.ceil() as i32)
+}
+
 /// Draws and presents one frame; returns (draw ms, present ms).
 pub(super) fn render(app: &mut App) -> Result<(f32, f32)> {
     let t0 = Instant::now();
@@ -453,8 +524,7 @@ pub(super) fn render(app: &mut App) -> Result<(f32, f32)> {
     let scale = n.scale;
     let (pw, ph) = ((win_w * scale).ceil() as i32, (win_h * scale).ceil() as i32);
     // Sized once for the largest state so growing never reallocates mid-animation.
-    let cap_w = ((MAX_NOTCH_W + 2.0 * (FLARE + SHADOW)) * scale).ceil() as i32;
-    let cap_h = ((MAX_NOTCH_H + crate::config::MAX_NOTCH_GAP as f32 + SHADOW + crate::lyric_style::ROOM_MAX) * scale).ceil() as i32;
+    let (cap_w, cap_h) = max_window_px(scale);
     n.surface.ensure(pw.max(cap_w), ph.max(cap_h));
     if n.rt.is_none() {
         n.rt = Some(gfx::dc_render_target(&app.gfx)?);
@@ -477,6 +547,9 @@ pub(super) fn render(app: &mut App) -> Result<(f32, f32)> {
     let end = unsafe { rt.EndDraw(None, None) };
     if let Err(e) = end {
         app.notch.rt = None;
+        app.notch.art = None;
+        app.notch.bitmaps.clear();
+        app.notch.glass.forget_target();
         return Err(e);
     }
     let t1 = Instant::now();

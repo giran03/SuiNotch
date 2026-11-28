@@ -3,43 +3,41 @@
 use super::*;
 
 impl Ui<'_, '_> {
-    pub(super) fn page(&mut self, app: &App) {
-        let cfg = app.cfg.clone();
+    pub(super) fn page(&mut self, app: &mut App) {
         let scroll = self.s.scroll.value;
         let clip = R::new(SIDEBAR + 1.0, TITLE_H - 8.0, W - SIDEBAR - 1.0, H - TITLE_H + 8.0);
         self.cv.push_clip_rrect(clip, 0.0, 1.0);
         self.y = TITLE_H - 10.0 - scroll;
+        self.page_start = self.y;
         let start = self.y;
         self.row_index = 0;
         match self.s.page {
             _ if !self.s.query.is_empty() => self.search_results(),
-            0 => self.general(&cfg),
-            1 => self.display(&cfg),
-            2 => self.appearance(&cfg),
+            0 => self.general(&mut app.cfg),
+            1 => self.display(&mut app.cfg),
+            2 | GLASS_PAGE => {
+                let status = super::glass::Status::of(app);
+                self.appearance_and_glass(&mut app.cfg, status);
+            }
             3 => {
                 // What the song on screen has, so the Second line setting can say whether it will show anything.
-                let extras = (!app.lyrics.is_empty()).then(|| (!app.lyrics_translation.is_empty(), !app.lyrics_romaji.is_empty()));
-                self.music(&cfg, app.recent.items.len(), extras, app.media.as_ref().map(|m| &m.info))
+                let extras = (!app.lyrics.is_empty()).then_some((!app.lyrics_translation.is_empty(), !app.lyrics_romaji.is_empty()));
+                self.music(&mut app.cfg, app.recent.items.len(), extras, app.media.as_ref().map(|m| &m.info))
             }
-            4 => self.todo(&cfg),
-            5 => self.calendar(&cfg, app),
-            6 => self.pomodoro(&cfg),
-            7 => self.water(&cfg),
-            8 => self.shelf(&cfg, app.shelf.items.len()),
-            9 => self.clipboard(&cfg, app.clips.items.len()),
-            10 => self.hud(&cfg),
-            SOUNDS_PAGE => self.sounds(&cfg),
-            CHANGELOG_PAGE => self.changelog(),
+            4..=7 => self.productivity(&mut app.cfg, app.calendar.len(), app.calendar_synced, &app.calendar_error),
+            8 | 9 => self.shelf_and_clipboard(&mut app.cfg, app.shelf.items.len(), app.clips.items.len()),
+            10 | SOUNDS_PAGE => self.hud_and_sounds(&mut app.cfg),
+            CHANGELOG_PAGE => self.updates(&mut app.cfg, &app.update),
             DIAG_PAGE => self.diagnostics(),
-            _ => self.about(&cfg, &app.update),
+            _ => self.about(),
         }
         self.s.content_h = self.y - start;
         self.cv.pop();
         // Keep hits from scrolled-out content from stealing clicks in the title area.
-        self.s.hits.retain(|(r, a)| matches!(a, Act::Page(_)) || r.bottom() > TITLE_H - 8.0);
+        self.s.hits.retain(|(r, a)| matches!(a, Act::Page(_) | Act::Section(_)) || r.bottom() > TITLE_H - 8.0);
     }
 
-    fn general(&mut self, c: &Config) {
+    fn general(&mut self, c: &mut Config) {
         self.title("General");
         self.section("Startup");
         let r = self.card(&[ROW]);
@@ -68,17 +66,12 @@ impl Ui<'_, '_> {
         self.toggle(c, r[2], "Tooltips", Some("A short hint when you rest on a button that needs explaining"), |c| &mut c.tooltips);
         self.toggle(c, r[3], "Sui mascot", Some("A little droplet that lives in the notch"), |c| &mut c.mascot);
         self.toggle(c, r[4], "Sui reactions", Some("Sui cheers for finished focus sessions, goals and tasks, and naps on long breaks"), |c| &mut c.sui_reactions);
-        self.section("Sounds and quiet");
-        let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB]);
-        self.toggle(c, r[0], "Reminder sounds", Some("Chimes for timers, tasks, calendar and water"), |c| &mut c.sounds);
-        self.toggle(c, r[1], "Respect Do Not Disturb", Some("Hold reminders while Windows is in Do Not Disturb, presenting or gaming"), |c| &mut c.respect_quiet);
-        self.button(r[2], "Sound library", Some("Presets, custom imports and reminder choices"), "Open", Act::Link(SOUNDS_PAGE), false);
         self.section("Full screen");
         let r = self.card(&[ROW_SUB]);
         self.toggle(c, r[0], "Hide in full screen", Some("Games, videos and slides that fill the screen"), |c| &mut c.hide_fullscreen);
     }
 
-    fn display(&mut self, c: &Config) {
+    fn display(&mut self, c: &mut Config) {
         self.title("Display");
         self.section("Show the notch on");
         let monitors = self.s.monitors.clone();
@@ -99,9 +92,10 @@ impl Ui<'_, '_> {
             self.radio_with_meta(rows[i + 3], &name, &size, selected, Act::Display(Some(i)), accent);
         }
         self.section("Behaviour");
-        let r = self.card(&[ROW_SUB, ROW_SEG]);
+        let r = self.card(&[ROW_SUB, ROW_SEG, ROW_SEG]);
         self.toggle(c, r[0], "Open on hover", Some("Otherwise click the notch to open it"), |c| &mut c.expand_on_hover);
         self.seg_row(c, r[1], "Hover delay", Some("How long to rest on the notch before it opens"), &config::HOVER_DELAY_LABELS, |c| &mut c.hover_delay);
+        self.seg_row(c, r[2], "Hover close delay", Some("How long the notch stays open after the pointer leaves"), &config::HOVER_CLOSE_DELAY_LABELS, |c| &mut c.hover_close_delay);
     }
 
     fn radio(&mut self, r: R, label: &str, sub: Option<&str>, on: bool, act: Act, accent: C) {
@@ -124,8 +118,8 @@ impl Ui<'_, '_> {
         self.cv.text(meta, R::new(r.right() - 220.0, r.y, 170.0, r.h), 12.0, 500, DIM, Align::Right);
     }
 
-    fn appearance(&mut self, c: &Config) {
-        self.title("Appearance");
+    fn appearance_and_glass(&mut self, c: &mut Config, status: super::glass::Status) {
+        self.title("Appearance & Glass");
         self.section("Accent colour");
         let r = self.card(&[64.0, ROW_SUB]);
         let row = r[0];
@@ -147,25 +141,21 @@ impl Ui<'_, '_> {
             None => "Windows' accent colour couldn't be read, so your pick above is used",
         };
         self.toggle(c, r[1], "Use the Windows accent colour", Some(sub), |c| &mut c.accent_follow_system);
-        self.section("Style");
-        let r = self.card(&[ROW_SEG, ROW_SUB]);
+        self.section("Notch style & shape");
+        let r = self.card(&[ROW_SEG, ROW_SUB, ROW_SEG, ROW_SUB]);
         self.seg_row(c, r[0], "Notch style", Some("Docked blends into the screen edge, Floating hovers below it, Flat sits square against it"), &config::NOTCH_STYLE_LABELS, |c| &mut c.notch_style);
         self.stepper(c, r[1], "Floating gap", Some("Space between the screen edge and a floating notch"), |c| &mut c.notch_gap, 2, config::MIN_NOTCH_GAP, config::MAX_NOTCH_GAP, &|v| format!("{v} px"));
-        self.section("Shape");
-        let r = self.card(&[ROW_SEG, ROW_SUB, ROW_SUB]);
-        self.seg_row(c, r[0], "Corner roundness", Some("How soft the bottom corners of the notch are"), &config::ROUNDNESS_LABELS, |c| &mut c.roundness);
-        self.toggle(c, r[1], "Frosted glass", Some("A slightly translucent notch with a fine edge"), |c| &mut c.glass);
-        self.toggle(c, r[2], "Shadow", Some("A soft shadow under the open notch"), |c| &mut c.shadow);
-        self.section("Motion");
-        let r = self.card(&[ROW_SEG]);
+        self.seg_row(c, r[2], "Corner roundness", Some("How soft the bottom corners of the notch are"), &config::ROUNDNESS_LABELS, |c| &mut c.roundness);
+        self.toggle(c, r[3], "Shadow", Some("A soft shadow under the open notch"), |c| &mut c.shadow);
+        self.section("Motion & clock");
+        let r = self.card(&[ROW_SEG, ROW_SEG]);
         self.seg_row(c, r[0], "Animation style", Some("Spring feel for opening, closing and switching pages"), &config::ANIMATION_LABELS, |c| &mut c.animation);
-        self.section("Clock");
-        let r = self.card(&[ROW_SEG]);
-        self.seg_row(c, r[0], "Time format", Some("System follows your Windows region settings"), &config::CLOCK_LABELS, |c| &mut c.clock_format);
+        self.seg_row(c, r[1], "Time format", Some("System follows your Windows region settings"), &config::CLOCK_LABELS, |c| &mut c.clock_format);
+        self.glass_sections(c, status);
     }
 
     /// `extras` is (has a translation, has romaji) for the song on screen, or None when it has no lyrics.
-    fn music(&mut self, c: &Config, recent: usize, extras: Option<(bool, bool)>, media: Option<&crate::events::MediaInfo>) {
+    fn music(&mut self, c: &mut Config, recent: usize, extras: Option<(bool, bool)>, media: Option<&crate::events::MediaInfo>) {
         self.title("Music and lyrics");
         self.section("Lyrics");
         let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB]);
@@ -209,17 +199,18 @@ impl Ui<'_, '_> {
     }
 
     /// Reserve the preview in normal flow and return its bounded sticky rectangle.
-    fn lyric_look_settings(&mut self, c: &Config, extras: Option<(bool, bool)>) -> R {
+    fn lyric_look_settings(&mut self, c: &mut Config, extras: Option<(bool, bool)>) -> R {
         use crate::lyric_style as ls;
         let off = !c.lyrics_pill;
         let in_notch = !c.lyric_look().below_notch();
         let preview_y = self.y;
+        self.s.outline.push(("Lyrics preview".to_string(), (preview_y - self.page_start).max(0.0)));
         let preview_h = 22.0 + ROW_PREVIEW + 18.0;
         self.y += preview_h;
         self.section("Lyrics look");
         let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SEG, ROW_SEG, ROW_SEG]);
         self.dimmed(off, |ui| {
-            ui.seg_row(c, r[0], "Lyric preset", Some("Start from a look, then change any choice below; it reads Custom once they match no preset"), &ls::PRESET_LABELS, |c| &mut c.lyrics_preset);
+            ui.seg_row(c, r[0], "Lyric preset", Some("Start from a look, then change any choice. Your choices here are the Custom lyrics mode"), &ls::PRESET_LABELS, |c| &mut c.lyrics_preset);
             ui.seg_row(c, r[1], "Placement", Some("Below the notch, inside it, or both at once"), &ls::PLACE_LABELS, |c| &mut c.lyrics_place);
         });
         self.dimmed(off || in_notch, |ui| {
@@ -252,44 +243,66 @@ impl Ui<'_, '_> {
         R::new(self.x, y, self.w, preview_h)
     }
 
-    fn todo(&mut self, c: &Config) {
-        self.title("To-do");
-        self.section("Reminders");
-        let r = self.card(&[ROW_SEG]);
+    fn productivity(&mut self, c: &mut Config, cal_len: usize, cal_synced: Option<i64>, cal_err: &str) {
+        self.title("Productivity");
+        self.section("To-do");
+        let r = self.card(&[ROW_SEG, ROW_SUB, ROW_SUB]);
         self.seg_row(c, r[0], "Snooze for", Some("When a \"Time's up!\" reminder is snoozed"), &config::SNOOZE_LABELS, |c| &mut c.todo_snooze);
-        self.section("List");
-        let r = self.card(&[ROW_SUB, ROW_SUB]);
-        self.toggle(c, r[0], "Show completed tasks", Some("Keep finished tasks visible, crossed out"), |c| &mut c.todo_show_done);
-        self.toggle(c, r[1], "Clear completed tasks daily", Some("Finished tasks disappear the next morning"), |c| &mut c.todo_clear_done_daily);
-    }
+        self.toggle(c, r[1], "Show completed tasks", Some("Keep finished tasks visible, crossed out"), |c| &mut c.todo_show_done);
+        self.toggle(c, r[2], "Clear completed tasks daily", Some("Finished tasks disappear the next morning"), |c| &mut c.todo_clear_done_daily);
 
-    fn calendar(&mut self, c: &Config, app: &App) {
-        self.title("Calendar");
-        self.section("Calendar page");
+        self.section("Calendar");
         let r = self.card(&[ROW_SEG, ROW_SUB]);
         self.label(R::new(r[0].x, r[0].y, r[0].w, 38.0).offset(0.0, 4.0), "Week starts on", None);
         let bar = R::new(r[0].x + 16.0, r[0].bottom() - 42.0, r[0].w - 32.0, 30.0);
         self.week_seg(c, bar);
         self.toggle(c, r[1], "Day dots", Some("Mark days that have tasks or events"), |c| &mut c.calendar_dots);
-        self.calendar_link(c, app);
+        self.calendar_link(c, cal_len, cal_synced, cal_err);
+
+        self.section("Pomodoro");
+        let mins = |v: u32| format!("{v} min");
+        let r = self.card(&[ROW, ROW, ROW, ROW]);
+        self.stepper(c, r[0], "Focus", None, |c| &mut c.focus_min, 5, 5, 120, &mins);
+        self.stepper(c, r[1], "Short break", None, |c| &mut c.short_break_min, 1, 1, 30, &mins);
+        self.stepper(c, r[2], "Long break", None, |c| &mut c.long_break_min, 5, 5, 60, &mins);
+        self.stepper(c, r[3], "Sessions before a long break", None, |c| &mut c.sessions_before_long, 1, 2, 8, &|v| v.to_string());
+        self.section("Pomodoro flow");
+        let r = self.card(&[ROW_SUB, ROW_SUB]);
+        self.toggle(c, r[0], "Start breaks automatically", Some("Begin the break as soon as focus ends"), |c| &mut c.auto_start_breaks);
+        self.toggle(c, r[1], "Start focus automatically", Some("Begin the next session when a break ends"), |c| &mut c.auto_start_focus);
+
+        self.section("Water reminders");
+        let hour = |v: u32| format!("{v:02}:00");
+        let r = self.card(&[ROW_SUB, ROW, ROW, ROW]);
+        self.toggle(c, r[0], "Water reminders", Some("A gentle nudge during your hours until the goal is met"), |c| &mut c.water_enabled);
+        self.stepper(c, r[1], "Remind every", None, |c| &mut c.water_interval_min, 15, 15, 240, &|v| format!("{v} min"));
+        self.stepper(c, r[2], "From", None, |c| &mut c.water_start_hour, 1, 0, 22, &hour);
+        self.stepper(c, r[3], "Until", None, |c| &mut c.water_end_hour, 1, 1, 24, &hour);
+        self.section("Water amounts");
+        let r = self.card(&[ROW_SUB, ROW_SUB]);
+        self.stepper(c, r[0], "Glass size", Some("Added each time you press Drink"), |c| &mut c.glass_ml, 50, 50, 2000, &|v| format!("{v} ml"));
+        self.stepper(c, r[1], "Daily goal", Some("Pick any goal that suits you"), |c| &mut c.goal_ml, 100, 500, 6000, &|v| format!("{:.1} L", v as f32 / 1000.0));
+        self.section("Today's water");
+        let r = self.card(&[ROW_SUB]);
+        self.button(r[0], "Reset today's log", Some("Removes every drink logged today"), "Reset", Act::ResetWater, true);
     }
 
     /// The calendar link: paste one, then see its status, refresh it or remove it.
-    fn calendar_link(&mut self, c: &Config, app: &App) {
-        self.section("Events from your calendar");
+    fn calendar_link(&mut self, c: &mut Config, cal_len: usize, cal_synced: Option<i64>, cal_err: &str) {
+        self.section("Calendar events");
         if c.calendar_url.is_empty() {
             let r = self.card(&[ROW_SUB, ROW_SUB]);
-            let sub = if app.calendar_error.is_empty() { "Copy an iCal address or public Google Calendar embed link, then paste" } else { app.calendar_error.as_str() };
+            let sub = if cal_err.is_empty() { "Copy an iCal address or public Google Calendar embed link, then paste" } else { cal_err };
             self.button(r[0], "Add a calendar link", Some(sub), "Paste link", Act::PasteCalendar, false);
             self.label(r[1], "Where to find it", Some("Outlook: Publish a calendar, ICS link. Google: public embed or public/private iCal address"));
             return;
         }
         let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB]);
-        let status = if !app.calendar_error.is_empty() {
-            app.calendar_error.clone()
+        let status = if !cal_err.is_empty() {
+            cal_err.to_string()
         } else {
-            match app.calendar_synced {
-                Some(t) => format!("{} events  ·  updated {}", app.calendar.len(), sys::format_time(&crate::store::local(t), c.clock_format)),
+            match cal_synced {
+                Some(t) => format!("{} events  ·  updated {}", cal_len, sys::format_time(&crate::store::local(t), c.clock_format)),
                 None => "Loading events…".to_string(),
             }
         };
@@ -313,55 +326,17 @@ impl Ui<'_, '_> {
         }
     }
 
-    fn pomodoro(&mut self, c: &Config) {
-        self.title("Pomodoro");
-        self.section("Durations");
-        let mins = |v: u32| format!("{v} min");
-        let r = self.card(&[ROW, ROW, ROW, ROW]);
-        self.stepper(c, r[0], "Focus", None, |c| &mut c.focus_min, 5, 5, 120, &mins);
-        self.stepper(c, r[1], "Short break", None, |c| &mut c.short_break_min, 1, 1, 30, &mins);
-        self.stepper(c, r[2], "Long break", None, |c| &mut c.long_break_min, 5, 5, 60, &mins);
-        self.stepper(c, r[3], "Sessions before a long break", None, |c| &mut c.sessions_before_long, 1, 2, 8, &|v| v.to_string());
-        self.section("Flow");
-        let r = self.card(&[ROW_SUB, ROW_SUB]);
-        self.toggle(c, r[0], "Start breaks automatically", Some("Begin the break as soon as focus ends"), |c| &mut c.auto_start_breaks);
-        self.toggle(c, r[1], "Start focus automatically", Some("Begin the next session when a break ends"), |c| &mut c.auto_start_focus);
-    }
-
-    fn water(&mut self, c: &Config) {
-        self.title("Water");
-        self.section("Reminders");
-        let hour = |v: u32| format!("{v:02}:00");
-        let r = self.card(&[ROW_SUB, ROW, ROW, ROW]);
-        self.toggle(c, r[0], "Water reminders", Some("A gentle nudge during your hours until the goal is met"), |c| &mut c.water_enabled);
-        self.stepper(c, r[1], "Remind every", None, |c| &mut c.water_interval_min, 15, 15, 240, &|v| format!("{v} min"));
-        self.stepper(c, r[2], "From", None, |c| &mut c.water_start_hour, 1, 0, 22, &hour);
-        self.stepper(c, r[3], "Until", None, |c| &mut c.water_end_hour, 1, 1, 24, &hour);
-        self.section("Amounts");
-        let r = self.card(&[ROW_SUB, ROW_SUB]);
-        self.stepper(c, r[0], "Glass size", Some("Added each time you press Drink"), |c| &mut c.glass_ml, 50, 50, 2000, &|v| format!("{v} ml"));
-        self.stepper(c, r[1], "Daily goal", Some("Pick any goal that suits you"), |c| &mut c.goal_ml, 100, 500, 6000, &|v| format!("{:.1} L", v as f32 / 1000.0));
-        self.section("Today");
-        let r = self.card(&[ROW_SUB]);
-        self.button(r[0], "Reset today's log", Some("Removes every drink logged today"), "Reset", Act::ResetWater, true);
-    }
-
-    fn shelf(&mut self, c: &Config, count: usize) {
-        self.title("Shelf");
-        self.section("Behaviour");
-        let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB]);
+    fn shelf_and_clipboard(&mut self, c: &mut Config, shelf_count: usize, clips_count: usize) {
+        self.title("Shelf & Clipboard");
+        self.section("File shelf");
+        let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB]);
         self.toggle(c, r[0], "Open the shelf when dragging", Some("The notch opens as files move over it"), |c| &mut c.shelf_open_on_drag);
         self.toggle(c, r[1], "Remove after dragging out", Some("Otherwise items stay until you remove them"), |c| &mut c.shelf_remove_after_drag);
         self.toggle(c, r[2], "Show file sizes", None, |c| &mut c.shelf_show_sizes);
-        self.section("Items");
-        let r = self.card(&[ROW_SUB]);
-        let sub = format!("{count} item{} on the shelf. Files themselves are not touched", if count == 1 { "" } else { "s" });
-        self.button(r[0], "Clear the shelf", Some(&sub), "Clear all", Act::ClearShelf, true);
-    }
+        let sub = format!("{shelf_count} item{} on the shelf. Files themselves are not touched", if shelf_count == 1 { "" } else { "s" });
+        self.button(r[3], "Clear the shelf", Some(&sub), "Clear all", Act::ClearShelf, true);
 
-    fn clipboard(&mut self, c: &Config, count: usize) {
-        self.title("Clipboard");
-        self.section("History");
+        self.section("Clipboard history");
         let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SEG]);
         self.toggle(c, r[0], "Keep clipboard history", Some("Texts and images you copy, on the Clipboard page"), |c| &mut c.clipboard_history);
         let (lo, hi) = (crate::clips::MIN_LIMIT, crate::clips::MAX_LIMIT);
@@ -370,15 +345,15 @@ impl Ui<'_, '_> {
         self.section("When you copy");
         let r = self.card(&[ROW_SUB]);
         self.toggle(c, r[0], "Show a popup", Some("A short note in the notch with what you copied"), |c| &mut c.hud_clipboard);
-        self.section("Privacy");
+        self.section("Clipboard privacy");
         let r = self.card(&[ROW_SUB]);
-        let sub = format!("{count} item{} kept now. Password managers' copies are never kept", if count == 1 { "" } else { "s" });
+        let sub = format!("{clips_count} item{} kept now. Password managers' copies are never kept", if clips_count == 1 { "" } else { "s" });
         self.button(r[0], "Clear clipboard history", Some(&sub), "Clear", Act::ClearClips, true);
     }
 
-    fn hud(&mut self, c: &Config) {
-        self.title("HUD and popups");
-        self.section("Show an overlay for");
+    fn hud_and_sounds(&mut self, c: &mut Config) {
+        self.title("HUD & Sounds");
+        self.section("On-screen overlays");
         let r = self.card(&[ROW, ROW, ROW, ROW, ROW, ROW, ROW]);
         self.toggle(c, r[0], "Volume", None, |c| &mut c.hud_volume);
         self.toggle(c, r[1], "Brightness", None, |c| &mut c.hud_brightness);
@@ -387,17 +362,36 @@ impl Ui<'_, '_> {
         self.toggle(c, r[4], "Battery and charger", None, |c| &mut c.hud_battery);
         self.toggle(c, r[5], "Wi-Fi", None, |c| &mut c.hud_wifi);
         self.toggle(c, r[6], "Headphones", None, |c| &mut c.hud_headphones);
-        self.section("Style");
+        self.section("Overlay style");
         let r = self.card(&[ROW_SEG, ROW_SEG]);
         self.seg_row(c, r[0], "Layout", Some("Compact fits the notch, Wide adds a label"), &config::HUD_STYLE_LABELS, |c| &mut c.hud_style);
         self.seg_row(c, r[1], "Stays for", Some("How long an overlay is shown"), &config::HUD_DURATION_LABELS, |c| &mut c.hud_duration);
+        self.sounds_sections(c);
     }
 
-    fn changelog(&mut self) {
-        self.title("What's new");
-        let version = env!("CARGO_PKG_VERSION");
-        let r = self.card(&[ROW_SUB]);
-        self.button(r[0], &format!("SuiNotch {version}"), Some("Release notes for the version you're running"), "Back to About", Act::Link(ABOUT_PAGE), false);
+    fn updates(&mut self, cfg: &mut Config, update: &Status) {
+        self.title("Updates");
+        self.section("Software updates");
+        let r = self.card(&[ROW_SUB, ROW_SEG]);
+        let current = env!("CARGO_PKG_VERSION");
+        let (label, sub, button) = match update {
+            Status::Idle => ("Updates".to_string(), format!("Version {current}"), Some(("Check now", Act::CheckUpdate))),
+            Status::Checking => ("Checking for updates…".to_string(), format!("Version {current}"), None),
+            Status::UpToDate => ("You're up to date".to_string(), format!("Version {current} is the latest"), Some(("Check again", Act::CheckUpdate))),
+            Status::Available(rel) => (format!("Version {} is available", rel.version), format!("You have {current}"), Some(("Install and restart", Act::InstallUpdate))),
+            Status::Downloading(v) => (format!("Downloading {v}…"), "Downloading and verifying the update".to_string(), None),
+            Status::Ready(download) => (format!("Version {} is ready", download.release.version), "Download verified; restart when you're ready".to_string(), Some(("Install and restart", Act::InstallUpdate))),
+            Status::Installing(v) => (format!("Installing {v}…"), "SuiNotch restarts by itself in a moment".to_string(), None),
+            Status::Installed(v) => (format!("Version {v} installed"), "Reopen SuiNotch if it hasn't restarted yet".to_string(), None),
+            Status::InstallFailed { message, .. } => ("Couldn't install the update".to_string(), message.clone(), Some(("Retry install", Act::InstallUpdate))),
+            Status::Failed(msg) => ("Couldn't update".to_string(), msg.clone(), Some(("Try again", Act::CheckUpdate))),
+        };
+        match button {
+            Some((text, act)) => self.button(r[0], &label, Some(&sub), text, act, false),
+            None => self.label(r[0], &label, Some(&sub)),
+        }
+        self.seg_row(cfg, r[1], "Automatic updates", Some("Automatic installs only while you're away from the PC"), &update::MODE_LABELS, |c| &mut c.update_mode);
+
         let blocks = changelog::parse(changelog::TEXT);
         let mut bullets: Vec<&str> = Vec::new();
         for block in &blocks {
@@ -445,7 +439,7 @@ impl Ui<'_, '_> {
         }
     }
 
-    fn about(&mut self, cfg: &Config, update: &Status) {
+    fn about(&mut self) {
         self.title("About");
         let r = self.card(&[150.0]);
         let row = r[0];
@@ -459,27 +453,6 @@ impl Ui<'_, '_> {
         self.cv.text(DEVELOPER, R::new(r[0].right() - 216.0, r[0].y, 200.0, r[0].h), 13.0, 600, C::WHITE, Align::Right);
         self.button(r[1], "Support", Some(SUPPORT_EMAIL), "Email us", Act::Support, false);
         self.button(r[2], "Support the developers", Some("SuiNotch is free. A coffee helps keep it growing"), "Buy us a coffee", Act::Coffee, false);
-        self.section("Updates");
-        let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SEG]);
-        let current = env!("CARGO_PKG_VERSION");
-        self.button(r[1], "What's new", Some(&format!("Changes in version {current}")), "View changelog", Act::Link(CHANGELOG_PAGE), false);
-        let (label, sub, button) = match update {
-            Status::Idle => ("Updates".to_string(), format!("Version {current}"), Some(("Check now", Act::CheckUpdate))),
-            Status::Checking => ("Checking for updates…".to_string(), format!("Version {current}"), None),
-            Status::UpToDate => ("You're up to date".to_string(), format!("Version {current} is the latest"), Some(("Check again", Act::CheckUpdate))),
-            Status::Available(rel) => (format!("Version {} is available", rel.version), format!("You have {current}"), Some(("Install and restart", Act::InstallUpdate))),
-            Status::Downloading(v) => (format!("Downloading {v}…"), "Downloading and verifying the update".to_string(), None),
-            Status::Ready(download) => (format!("Version {} is ready", download.release.version), "Download verified; restart when you're ready".to_string(), Some(("Install and restart", Act::InstallUpdate))),
-            Status::Installing(v) => (format!("Installing {v}…"), "SuiNotch restarts by itself in a moment".to_string(), None),
-            Status::Installed(v) => (format!("Version {v} installed"), "Reopen SuiNotch if it hasn't restarted yet".to_string(), None),
-            Status::InstallFailed { message, .. } => ("Couldn't install the update".to_string(), message.clone(), Some(("Retry install", Act::InstallUpdate))),
-            Status::Failed(msg) => ("Couldn't update".to_string(), msg.clone(), Some(("Try again", Act::CheckUpdate))),
-        };
-        match button {
-            Some((text, act)) => self.button(r[0], &label, Some(&sub), text, act, false),
-            None => self.label(r[0], &label, Some(&sub)),
-        }
-        self.seg_row(cfg, r[2], "Automatic updates", Some("Automatic installs only while you're away from the PC"), &update::MODE_LABELS, |c| &mut c.update_mode);
         self.section("Debug");
         let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB]);
         self.button(r[0], "Preview Updates tab", Some("Step through test states; closes when you leave the tab"), "Open preview", Act::DebugUpdates, false);

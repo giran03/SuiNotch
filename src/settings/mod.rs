@@ -26,6 +26,7 @@ use crate::update::{self, Status};
 
 mod controls;
 mod diag;
+pub(crate) mod glass;
 mod pages;
 mod preview;
 mod search;
@@ -36,18 +37,23 @@ use preview::ROW_PREVIEW;
 
 pub const SOUNDS_PAGE: usize = 11;
 pub const ABOUT_PAGE: usize = 12;
+/// Shown in the sidebar right after Appearance (see `NAV`).
+pub const GLASS_PAGE: usize = 13;
 /// "What's new": reached from About, so it has no sidebar entry of its own.
-pub const CHANGELOG_PAGE: usize = 13;
+pub const CHANGELOG_PAGE: usize = 14;
 /// Diagnostics: also reached from About.
-pub const DIAG_PAGE: usize = 14;
+pub const DIAG_PAGE: usize = 15;
+/// The sidebar's order, by page. About is last, pinned to the bottom.
+const NAV: [usize; 9] = [0, 1, 2, 3, 4, 8, SOUNDS_PAGE, CHANGELOG_PAGE, ABOUT_PAGE];
 /// Longest text the search box takes.
 const MAX_QUERY_CHARS: usize = 40;
 pub const DEVELOPER: &str = "CafeTako";
 pub const SUPPORT_EMAIL: &str = "support@cafetako.com";
 pub const COFFEE_URL: &str = "https://buymeacoffee.com/cafetako";
-const W: f32 = 800.0;
-const H: f32 = 580.0;
-const SIDEBAR: f32 = 228.0;
+const W: f32 = 980.0;
+const H: f32 = 680.0;
+const SIDEBAR: f32 = 256.0;
+const CONTENT_PAD: f32 = 36.0;
 const TITLE_H: f32 = 44.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const T_ANIM: usize = 1;
@@ -74,21 +80,35 @@ struct Category {
     tile: u32,
 }
 
-const CATEGORIES: [Category; 13] = [
+const CATEGORIES: [Category; 15] = [
     Category { name: "General", glyph: icon::SETTINGS, tile: 0x8E8E93 },
     Category { name: "Display", glyph: icon::DISPLAY, tile: 0x5E5CE6 },
-    Category { name: "Appearance", glyph: icon::COLOR, tile: 0x3A3A3C },
-    Category { name: "Music and lyrics", glyph: icon::MUSIC, tile: 0xFF375F },
-    Category { name: "To-do", glyph: icon::CHECK, tile: 0x30B85A },
+    Category { name: "Appearance & Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
+    Category { name: "Music & lyrics", glyph: icon::MUSIC, tile: 0xFF375F },
+    Category { name: "Productivity", glyph: icon::CHECK, tile: 0x30B85A },
     Category { name: "Calendar", glyph: icon::CALENDAR, tile: 0xFF453A },
     Category { name: "Pomodoro", glyph: icon::TIMER, tile: 0xFF7A1A },
     Category { name: "Water", glyph: '\u{0}', tile: 0x0A84FF },
-    Category { name: "Shelf", glyph: icon::FOLDER, tile: 0xF5B400 },
+    Category { name: "Shelf & Clipboard", glyph: icon::FOLDER, tile: 0xF5B400 },
     Category { name: "Clipboard", glyph: icon::CLIPBOARD, tile: 0xBF5AF2 },
-    Category { name: "HUD and popups", glyph: icon::BELL, tile: 0x32ADE6 },
-    Category { name: "Sounds", glyph: icon::BELL, tile: 0xA78BFA },
+    Category { name: "HUD & popups", glyph: icon::BELL, tile: 0x32ADE6 },
+    Category { name: "HUD & Sounds", glyph: icon::BELL, tile: 0xA78BFA },
     Category { name: "About", glyph: icon::INFO, tile: 0x636366 },
+    Category { name: "Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
+    Category { name: "Updates", glyph: '\u{E777}', tile: 0x0A84FF },
 ];
+
+/// Where a page sits in the sidebar; merged pages map to their combined tab, and subpages belong to About.
+fn nav_pos(page: usize) -> usize {
+    let canonical = match page {
+        GLASS_PAGE => 2,
+        5..=7 => 4,
+        9 => 8,
+        10 => SOUNDS_PAGE,
+        _ => page,
+    };
+    NAV.iter().position(|p| *p == canonical).unwrap_or(NAV.len() - 1)
+}
 
 type BoolField = fn(&mut Config) -> &mut bool;
 type IndexField = fn(&mut Config) -> &mut usize;
@@ -98,6 +118,8 @@ type NumField = fn(&mut Config) -> &mut u32;
 enum Act {
     Sound(sounds::Action),
     Page(usize),
+    /// An outline item under "On this page" that smoothly scrolls to that section.
+    Section(usize),
     /// An in-page button that switches pages (scrolls with the content, unlike the sidebar).
     Link(usize),
     Close,
@@ -138,6 +160,21 @@ enum Act {
     Coffee,
     CheckUpdate,
     InstallUpdate,
+    Slider(crate::glass::Knob),
+    KnobReset(crate::glass::Knob),
+    Choice(glass::Choice, usize),
+    Swatch(glass::Paint, usize),
+    PickColor(glass::Paint),
+    GlassReset,
+}
+
+struct ScrollDrag {
+    start_y: f32,
+    start_scroll: f32,
+    last_y: f32,
+    last_at: Instant,
+    vel: f32,
+    dragging: bool,
 }
 
 pub struct SettingsWindow {
@@ -146,6 +183,8 @@ pub struct SettingsWindow {
     page: usize,
     scroll: Spring,
     content_h: f32,
+    /// Section headers and their scroll offsets collected while laying out the current page.
+    outline: Vec<(String, f32)>,
     hits: Vec<(R, Act)>,
     hover: Option<Act>,
     pressed: Option<Act>,
@@ -160,8 +199,14 @@ pub struct SettingsWindow {
     /// Reset all settings was pressed once and waits for a second press.
     confirm_reset: bool,
     sound: sounds::State,
+    /// The slider being dragged, and the settings from before the drag began.
+    drag: Option<(crate::glass::Knob, Config)>,
+    /// Left-click drag-to-scroll state for the page content area.
+    scroll_drag: Option<ScrollDrag>,
     /// Roundness step the window corners were last set for.
     corners: usize,
+    anim_running: bool,
+    mouse_tracked: bool,
     mouse: (f32, f32),
     last: Instant,
     scale: f32,
@@ -176,6 +221,8 @@ pub fn open(page: Option<usize>) {
             if let (Some(s), Some(p)) = (app.settings.as_mut(), page) {
                 if p != SOUNDS_PAGE { s.sound.leave(); }
                 s.page = p;
+                s.query.clear();
+                s.confirm_reset = false;
                 s.scroll.snap(0.0);
             }
         });
@@ -199,18 +246,23 @@ pub fn open(page: Option<usize>) {
             page,
             scroll: Spring::new(0.0, 0.32, 1.0),
             content_h: 0.0,
+            outline: Vec::new(),
             hits: Vec::new(),
             hover: None,
             pressed: None,
             knobs: HashMap::new(),
             segs: HashMap::new(),
-            side_sel: Spring::new(page as f32, 0.3, 0.86),
+            side_sel: Spring::new(nav_pos(page) as f32, 0.3, 0.86),
             monitors: sys::monitors(),
             query: String::new(),
             diag: diag::Diag::default(),
             confirm_reset: false,
             sound: sounds::State::default(),
             corners: usize::MAX,
+            anim_running: false,
+            mouse_tracked: false,
+            drag: None,
+            scroll_drag: None,
             mouse: (-1.0, -1.0),
             last: Instant::now(),
             scale: scale.max(1.0),
@@ -242,8 +294,9 @@ fn create_window() -> Result<HWND> {
         let mut dpi = (96, 96);
         let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(mon, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1);
         let s = dpi.0 as f32 / 96.0;
-        let (w, h) = ((W * s) as i32, (H * s) as i32);
         let wa = info.rcWork;
+        let w = ((W * s) as i32).min(wa.right - wa.left - 24);
+        let h = ((H * s) as i32).min(wa.bottom - wa.top - 24);
         let x = (wa.left + wa.right - w) / 2;
         let y = (wa.top + wa.bottom - h) / 2;
         let hwnd = CreateWindowExW(
@@ -278,8 +331,10 @@ pub fn refresh(app: &App) {
 
 fn close(app: &mut App) {
     crate::sound::stop_preview();
+    end_drag(app);
     if let Some(s) = app.settings.take() {
         unsafe {
+            let _ = KillTimer(Some(s.hwnd), T_ANIM);
             let _ = DestroyWindow(s.hwnd);
         }
     }
@@ -337,6 +392,9 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
                 }
             }
+            if wparam.0 != SIZE_MINIMIZED as usize {
+                invalidate(s);
+            }
             None
         }
         WM_DPICHANGED => {
@@ -351,33 +409,121 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         }
         WM_MOUSEMOVE => {
             let (x, y) = pt(lparam);
+            if drag_slider(app, x) {
+                return Some(LRESULT(0));
+            }
             let s = app.settings.as_mut()?;
             s.mouse = (x, y);
+            if let Some(d) = s.scroll_drag.as_mut() {
+                let dy = y - d.start_y;
+                let now = Instant::now();
+                let dt = (now - d.last_at).as_secs_f32();
+                if dt > 0.001 {
+                    let inst_vel = (y - d.last_y) / dt;
+                    d.vel = d.vel * 0.5 + inst_vel * 0.5;
+                    d.last_y = y;
+                    d.last_at = now;
+                }
+                if !d.dragging && dy.abs() > 4.0 {
+                    d.dragging = true;
+                    s.pressed = None;
+                }
+                if d.dragging {
+                    let max = (s.content_h - (H - TITLE_H - 16.0)).max(0.0);
+                    let target = (d.start_scroll - dy).clamp(0.0, max);
+                    s.scroll.set(target);
+                    invalidate(s);
+                    return Some(LRESULT(0));
+                }
+            }
             let hover = s.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, a)| *a);
             if hover != s.hover {
                 s.hover = hover;
                 invalidate(s);
             }
-            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-            unsafe {
-                let _ = TrackMouseEvent(&mut tme);
+            if !s.mouse_tracked {
+                s.mouse_tracked = true;
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
             }
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE => {
             let s = app.settings.as_mut()?;
+            s.mouse_tracked = false;
             s.hover = None;
             invalidate(s);
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => {
+            let (x, y) = pt(lparam);
+            let hover = app.settings.as_ref().and_then(|s| s.hover);
+            if let Some(Act::Slider(k)) = hover {
+                let before = app.cfg.clone();
+                let s = app.settings.as_mut()?;
+                s.pressed = s.hover;
+                s.drag = Some((k, before));
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                drag_slider(app, x);
+                return Some(LRESULT(0));
+            }
             let s = app.settings.as_mut()?;
             s.pressed = s.hover;
+            if x > SIDEBAR && y >= TITLE_H {
+                s.scroll_drag = Some(ScrollDrag {
+                    start_y: y,
+                    start_scroll: s.scroll.target,
+                    last_y: y,
+                    last_at: Instant::now(),
+                    vel: 0.0,
+                    dragging: false,
+                });
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            }
             invalidate(s);
             Some(LRESULT(0))
         }
+        // Losing the pointer ends a drag too, keeping where the slider got to.
+        WM_CAPTURECHANGED => {
+            if let Some(s) = app.settings.as_mut() {
+                s.scroll_drag = None;
+            }
+            end_drag(app);
+            None
+        }
         WM_LBUTTONUP => {
             let (x, y) = pt(lparam);
+            if app.settings.as_ref().is_some_and(|s| s.drag.is_some()) {
+                end_drag(app);
+                // The drag is already over, so the capture message this sends finds nothing to do.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                return Some(LRESULT(0));
+            }
+            if let Some(d) = app.settings.as_mut().and_then(|s| s.scroll_drag.take()) {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if d.dragging {
+                    if let Some(s) = app.settings.as_mut() {
+                        if d.last_at.elapsed().as_secs_f32() < 0.08 && d.vel.abs() > 40.0 {
+                            let max = (s.content_h - (H - TITLE_H - 16.0)).max(0.0);
+                            let target = (s.scroll.target - d.vel * 0.14).clamp(0.0, max);
+                            s.scroll.set(target);
+                        }
+                        s.pressed = None;
+                        invalidate(s);
+                    }
+                    return Some(LRESULT(0));
+                }
+            }
             let s = app.settings.as_mut()?;
             let hit = s.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, a)| *a);
             let pressed = s.pressed.take();
@@ -410,9 +556,9 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 VK_ESCAPE => close(app),
                 VK_UP | VK_DOWN => {
                     s.sound.leave();
-                    let n = CATEGORIES.len() as i32;
+                    let n = NAV.len() as i32;
                     let d = if vk == VK_UP { -1 } else { 1 };
-                    s.page = ((s.page.min(ABOUT_PAGE) as i32 + d).rem_euclid(n)) as usize;
+                    s.page = NAV[(nav_pos(s.page) as i32 + d).rem_euclid(n) as usize];
                     s.scroll.snap(0.0);
                     invalidate(s);
                 }
@@ -440,6 +586,15 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             Some(LRESULT(0))
         }
         WM_TIMER if wparam.0 == T_ANIM => {
+            if unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
+                if let Some(s) = app.settings.as_mut() {
+                    s.anim_running = false;
+                }
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), T_ANIM);
+                }
+                return Some(LRESULT(0));
+            }
             paint(app);
             Some(LRESULT(0))
         }
@@ -447,7 +602,41 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             close(app);
             Some(LRESULT(0))
         }
+        WM_DESTROY => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), T_ANIM);
+            }
+            app.settings = None;
+            Some(LRESULT(0))
+        }
         _ => None,
+    }
+}
+
+/// Moves the dragged slider to the pointer. The notch follows at once; nothing is saved until
+/// the drag ends. False when no slider is being dragged.
+fn drag_slider(app: &mut App, x: f32) -> bool {
+    let Some(s) = app.settings.as_ref() else { return false };
+    let Some(k) = s.drag.as_ref().map(|d| d.0) else { return false };
+    if let Some((r, _)) = s.hits.iter().find(|(_, a)| *a == Act::Slider(k)) {
+        let value = glass::knob_at(k, *r, x);
+        app.cfg.liquid.set_knob(k, value);
+        crate::notch::request_frame(app);
+    }
+    if let Some(s) = &app.settings {
+        invalidate(s);
+    }
+    true
+}
+
+fn end_drag(app: &mut App) {
+    let Some((_, before)) = app.settings.as_mut().and_then(|s| s.drag.take()) else { return };
+    // Saved through the usual path, which compares against the settings from before the drag.
+    let after = std::mem::replace(&mut app.cfg, before);
+    app.set_config(after);
+    if let Some(s) = app.settings.as_mut() {
+        s.pressed = None;
+        invalidate(s);
     }
 }
 
@@ -468,6 +657,16 @@ fn act(app: &mut App, a: Act) {
     }
     match a {
         Act::Sound(action) => { sounds::act(app, action); return; }
+        Act::Section(i) => {
+            if let Some(s) = app.settings.as_mut() {
+                if let Some(&(_, offset)) = s.outline.get(i) {
+                    let max = (s.content_h - (H - TITLE_H - 16.0)).max(0.0);
+                    s.scroll.set((offset - 12.0).clamp(0.0, max));
+                    invalidate(s);
+                }
+            }
+            return;
+        }
         Act::Page(_) | Act::Link(_) | Act::Found(_) => {
             let p = match a {
                 Act::Page(p) | Act::Link(p) => p,
@@ -532,14 +731,8 @@ fn act(app: &mut App, a: Act) {
             let v = f(&mut c);
             *v = !*v;
         }
-        Act::Seg(f, i) => {
-            // The preset row is worked out from the other choices, so picking one means applying it.
-            let preset = c.lyrics_preset;
-            *f(&mut c) = i;
-            if c.lyrics_preset != preset {
-                crate::lyric_style::apply_preset(&mut c);
-            }
-        }
+        // Lyric look rows are also recorded for the Custom lyrics mode; other rows leave it as it was.
+        Act::Seg(f, i) => crate::lyric_style::settings_edit(&mut c, |c| *f(c) = i),
         Act::Step(f, d, lo, hi) => {
             let v = f(&mut c);
             *v = (*v as i64 + d as i64).clamp(lo as i64, hi as i64) as u32;
@@ -600,6 +793,7 @@ fn act(app: &mut App, a: Act) {
             app.clips.clear();
             app.notch.bitmaps.clear();
             crate::notch::notice(app, "Clipboard history cleared");
+            refresh(app);
             return;
         }
         Act::LyricsSource => {
@@ -634,6 +828,16 @@ fn act(app: &mut App, a: Act) {
             }
             return;
         }
+        // A press on a slider is handled by dragging.
+        Act::Slider(_) => return,
+        Act::KnobReset(k) => c.liquid.reset_knob(k),
+        Act::Choice(which, i) => which.apply(&mut c.liquid, i),
+        Act::Swatch(paint, i) => paint.pick(&mut c.liquid, i),
+        Act::PickColor(paint) => {
+            app::defer(app::Deferred::PickColor(paint));
+            return;
+        }
+        Act::GlassReset => c.liquid.reset_optics(),
         Act::Accent(i) => {
             c.accent = i;
             c.accent_follow_system = false;
@@ -650,6 +854,7 @@ fn act(app: &mut App, a: Act) {
             app.save_shelf();
             crate::dropped::sweep(&app.shelf);
             crate::notch::notice(app, "Shelf cleared");
+            refresh(app);
             return;
         }
         Act::ResetAll => {
@@ -744,29 +949,35 @@ fn paint_window(app: &mut App, s: &mut SettingsWindow) -> Result<()> {
         set_corners(s.hwnd, s.corners);
     }
     let round = app.cfg.roundness();
-    s.side_sel.set(s.page.min(ABOUT_PAGE) as f32);
+    s.side_sel.set(nav_pos(s.page) as f32);
     let mut moving = s.scroll.step(dt) | s.side_sel.step(dt);
     unsafe { rt.BeginDraw() };
     {
         let target: ID2D1RenderTarget = rt.cast()?;
         let mut cv = Canvas::new(&gfx, target)?;
         s.hits.clear();
+        s.outline.clear();
         cv.clear(BG);
-        draw_sidebar(&cv, s, round);
-        let mut ui = Ui { cv: &mut cv, s, y: 0.0, x: SIDEBAR + 28.0, w: W - SIDEBAR - 56.0, row_index: 0, moving: false, dt, round };
+        let accent = C::hex(app.cfg.accent_rgb());
+        let mut ui = Ui { cv: &mut cv, s, y: 0.0, x: SIDEBAR + CONTENT_PAD, w: W - SIDEBAR - CONTENT_PAD * 2.0, row_index: 0, moving: false, dt, round, page_start: 0.0 };
         ui.page(app);
         moving |= ui.moving;
+        draw_scrollbar(&cv, s);
+        draw_sidebar(&cv, s, round, accent);
         draw_title_buttons(&cv, s);
     }
     let end = unsafe { rt.EndDraw(None, None) };
     if end.is_err() {
         s.rt = None;
     }
-    unsafe {
-        if moving {
-            SetTimer(Some(s.hwnd), T_ANIM, 16, None);
-        } else {
-            let _ = KillTimer(Some(s.hwnd), T_ANIM);
+    if moving != s.anim_running {
+        s.anim_running = moving;
+        unsafe {
+            if moving {
+                SetTimer(Some(s.hwnd), T_ANIM, 16, None);
+            } else {
+                let _ = KillTimer(Some(s.hwnd), T_ANIM);
+            }
         }
     }
     Ok(())
@@ -784,27 +995,43 @@ fn set_corners(hwnd: HWND, roundness: usize) {
     }
 }
 
-fn draw_sidebar(cv: &Canvas, s: &mut SettingsWindow, round: f32) {
+fn draw_scrollbar(cv: &Canvas, s: &SettingsWindow) {
+    let view_h = H - TITLE_H - 16.0;
+    if s.content_h <= view_h {
+        return;
+    }
+    let track = R::new(W - 10.0, TITLE_H + 4.0, 4.0, H - TITLE_H - 12.0);
+    let thumb_h = (view_h / s.content_h * track.h).clamp(28.0, track.h);
+    let max_scroll = (s.content_h - view_h).max(1.0);
+    let t = (s.scroll.value / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = track.y + t * (track.h - thumb_h);
+    cv.fill_rrect(R::new(track.x, thumb_y, track.w, thumb_h), 2.0, C::WHITE.a(0.18));
+}
+
+fn draw_sidebar(cv: &Canvas, s: &mut SettingsWindow, round: f32, accent: C) {
     cv.fill_rect(R::new(0.0, 0.0, SIDEBAR, H), SIDE);
     cv.line(SIDEBAR, 0.0, SIDEBAR, H, LINE, 1.0);
     // Brand
     crate::tray::draw_mark_at(cv, 22.0, 14.0, 28.0);
     cv.display("SuiNotch", R::new(56.0, 12.0, 140.0, 30.0), 15.0, 700, C::WHITE, Align::Left);
     draw_search_box(cv, s, round);
-    let item_h = 34.0;
+    let item_h = 32.0;
     let top = 92.0;
-    let y_of = |i: usize| if i == ABOUT_PAGE { H - 18.0 - item_h } else { top + i as f32 * item_h };
+    let last = NAV.len() - 1;
+    let about_y = H - 18.0 - item_h;
+    let y_of = |i: usize| if i == last { about_y } else { top + i as f32 * item_h };
     // Sliding selection highlight between two neighbours of the spring position.
-    let p = s.side_sel.value;
-    let (a, b) = (p.floor() as usize, (p.ceil() as usize).min(ABOUT_PAGE));
+    let p = s.side_sel.value.clamp(0.0, last as f32);
+    let (a, b) = (p.floor() as usize, (p.ceil() as usize).min(last));
     let t = p - p.floor();
     let sel_y = y_of(a) + (y_of(b) - y_of(a)) * t;
-    cv.fill_rrect(R::new(12.0, sel_y, SIDEBAR - 24.0, item_h - 2.0), 9.0 * round, C::WHITE.a(0.09));
-    for (i, cat) in CATEGORIES.iter().enumerate() {
-        let r = R::new(12.0, y_of(i), SIDEBAR - 24.0, item_h - 2.0);
-        s.hits.push((r, Act::Page(i)));
-        let current = s.page.min(ABOUT_PAGE) == i;
-        if hovered(s, Act::Page(i)) && !current {
+    cv.fill_rrect(R::new(12.0, sel_y, SIDEBAR - 24.0, item_h - 1.0), 9.0 * round, C::WHITE.a(0.09));
+    for (i, &page) in NAV.iter().enumerate() {
+        let cat = &CATEGORIES[page];
+        let r = R::new(12.0, y_of(i), SIDEBAR - 24.0, item_h - 1.0);
+        s.hits.push((r, Act::Page(page)));
+        let current = nav_pos(s.page) == i;
+        if hovered(s, Act::Page(page)) && !current {
             cv.fill_rrect(r, 9.0 * round, C::WHITE.a(0.04));
         }
         let tile = R::new(r.x + 8.0, r.cy() - 11.0, 22.0, 22.0);
@@ -816,6 +1043,43 @@ fn draw_sidebar(cv: &Canvas, s: &mut SettingsWindow, round: f32) {
         }
         cv.text(cat.name, R::new(tile.right() + 12.0, r.y, r.w - 50.0, r.h), 13.0, if current { 600 } else { 500 }, C::WHITE, Align::Left);
     }
+
+    // "On this page" outline below the main tabs, above About.
+    if s.query.is_empty() && !s.outline.is_empty() {
+        let div_y = top + (last as f32) * item_h + 10.0;
+        cv.line(18.0, div_y, SIDEBAR - 18.0, div_y, LINE, 1.0);
+        cv.text("ON THIS PAGE", R::new(20.0, div_y + 10.0, SIDEBAR - 40.0, 16.0), 10.5, 650, C::WHITE.a(0.42), Align::Left);
+
+        let max_scroll = (s.content_h - (H - TITLE_H - 16.0)).max(0.0);
+        let scroll = s.scroll.value;
+        let active = if max_scroll > 0.0 && scroll >= max_scroll - 4.0 {
+            s.outline.len() - 1
+        } else {
+            s.outline.iter().rposition(|(_, off)| *off <= scroll + 56.0).unwrap_or(0)
+        };
+
+        let mut oy = div_y + 32.0;
+        let row_h = 24.0;
+        let max_y = about_y - 12.0;
+        for i in 0..s.outline.len() {
+            if oy + row_h > max_y {
+                break;
+            }
+            let r = R::new(14.0, oy, SIDEBAR - 28.0, row_h);
+            s.hits.push((r, Act::Section(i)));
+            let is_active = i == active;
+            if is_active {
+                cv.fill_rrect(r, 7.0 * round, C::WHITE.a(0.06));
+                cv.fill_rrect(R::new(r.x + 6.0, r.y + 5.0, 2.5, r.h - 10.0), 1.25, accent);
+            } else if hovered(s, Act::Section(i)) {
+                cv.fill_rrect(r, 7.0 * round, C::WHITE.a(0.04));
+            }
+            let title = &s.outline[i].0;
+            cv.text(title, R::new(r.x + 16.0, r.y, r.w - 22.0, r.h), 12.0, if is_active { 600 } else { 500 }, if is_active { C::WHITE } else { DIM }, Align::Left);
+            oy += row_h + 1.0;
+        }
+    }
+    cv.line(18.0, about_y - 10.0, SIDEBAR - 18.0, about_y - 10.0, LINE, 1.0);
 }
 
 /// The search field under the brand: type anywhere in the window to fill it.

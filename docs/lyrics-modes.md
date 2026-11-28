@@ -1,7 +1,10 @@
 # Lyrics button modes
 
-Right-click the lyrics icon for a menu of all modes (Auto, Outside, Inside, Both, Off), with the current mode checked.
-Choosing **Auto** applies the current selected lyric preset configured in Settings (e.g. Pill, In the notch, Text only, Karaoke, Glow, or Custom).
+Right-click the lyrics icon for a menu of all modes (Custom, Outside, Inside, Both, Off), with the current mode checked.
+Choosing **Custom** brings back your own lyric look from Settings > Music and lyrics: placement,
+backdrop, highlight, text colour, size, new-line animation, long lines, paused behaviour and second
+line (or the preset you picked there). That look is saved separately, so the other modes never
+overwrite it. Only changes made in Settings update it.
 Right-click the audio source switcher to choose an open player directly; multiple
 sessions from the same player are numbered. A player that closes while its menu is
 open is ignored if selected. Left-click keeps its usual cycling behavior. The notch

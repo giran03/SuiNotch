@@ -13,6 +13,8 @@ pub(super) struct Ui<'a, 'b> {
     pub(super) dt: f32,
     /// Corner roundness from Appearance, applied to cards and controls.
     pub(super) round: f32,
+    /// Top y-coordinate of the page before scrolling, used to compute section scroll offsets.
+    pub(super) page_start: f32,
 }
 
 pub(super) const ROW: f32 = 48.0;
@@ -34,13 +36,14 @@ impl Ui<'_, '_> {
     }
 
     pub(super) fn title(&mut self, t: &str) {
-        self.cv.display(t, R::new(self.x, self.y, self.w, 34.0), 22.0, 700, C::WHITE, Align::Left);
-        self.y += 46.0;
+        self.cv.display(t, R::new(self.x, self.y, self.w, 36.0), 24.0, 700, C::WHITE, Align::Left);
+        self.y += 48.0;
     }
 
     pub(super) fn section(&mut self, label: &str) {
-        self.cv.text(label, R::new(self.x + 4.0, self.y, self.w, 18.0), 12.0, 600, DIM, Align::Left);
-        self.y += 22.0;
+        self.s.outline.push((label.to_string(), (self.y - self.page_start).max(0.0)));
+        self.cv.text(label, R::new(self.x + 4.0, self.y, self.w, 18.0), 12.5, 600, C::WHITE.a(0.62), Align::Left);
+        self.y += 24.0;
     }
 
     /// Draws a card of `rows` heights and returns their rects.
@@ -48,6 +51,7 @@ impl Ui<'_, '_> {
         let total: f32 = heights.iter().sum();
         let r = R::new(self.x, self.y, self.w, total);
         self.cv.fill_rrect(r, 12.0 * self.round, CARD);
+        self.cv.stroke_rrect(r, 12.0 * self.round, C::WHITE.a(0.05), 1.0);
         let mut rows = Vec::new();
         let mut y = self.y;
         for (i, h) in heights.iter().enumerate() {
@@ -101,9 +105,9 @@ impl Ui<'_, '_> {
         self.s.hits.truncate(keep);
     }
 
-    pub(super) fn toggle(&mut self, cfg: &Config, r: R, label: &str, sub: Option<&str>, f: BoolField) {
+    pub(super) fn toggle(&mut self, cfg: &mut Config, r: R, label: &str, sub: Option<&str>, f: BoolField) {
         self.label_fit(r, label, sub, SWITCH_RESERVED);
-        let on = *f(&mut cfg.clone());
+        let on = *f(cfg);
         self.switch(cfg, r, f as usize, on, Act::Toggle(f), true);
     }
 
@@ -134,20 +138,28 @@ impl Ui<'_, '_> {
         self.cv.fill_rrect(R::new(kx - 9.0 - stretch * (1.0 - t), sw.cy() - 9.0, 18.0 + stretch, 18.0), 9.0, C::WHITE.a(fade));
     }
 
-    pub(super) fn segmented(&mut self, cfg: &Config, r: R, labels: &[&str], f: IndexField) {
-        let sel = *f(&mut cfg.clone());
-        let id = f as usize;
-        let spring = self.s.segs.entry(id).or_insert_with(|| Spring::new(sel as f32, 0.3, 0.82));
-        spring.set(sel as f32);
-        self.moving |= spring.step(self.dt);
-        let pos = spring.value;
+    pub(super) fn segmented(&mut self, cfg: &mut Config, r: R, labels: &[&str], f: IndexField) {
+        let sel = *f(cfg);
+        self.segments(r, labels, Some(sel), f as usize, |i| Act::Seg(f, i));
+    }
+
+    /// A button group with a sliding highlight, animated by the spring keyed `id`. With nothing
+    /// selected there is no highlight.
+    pub(super) fn segments(&mut self, r: R, labels: &[&str], selected: Option<usize>, id: usize, act: impl Fn(usize) -> Act) {
+        let sel = selected.unwrap_or(usize::MAX);
         let bar = R::new(r.x, r.y, r.w, 30.0);
         self.cv.fill_rrect(bar, 8.0 * self.round, C::WHITE.a(0.06));
         let seg_w = bar.w / labels.len() as f32;
-        self.cv.fill_rrect(R::new(bar.x + 2.0 + pos * seg_w, bar.y + 2.0, seg_w - 4.0, bar.h - 4.0), 6.5 * self.round, C::WHITE.a(0.16));
+        if let Some(sel) = selected {
+            let spring = self.s.segs.entry(id).or_insert_with(|| Spring::new(sel as f32, 0.3, 0.82));
+            spring.set(sel as f32);
+            self.moving |= spring.step(self.dt);
+            let pos = spring.value;
+            self.cv.fill_rrect(R::new(bar.x + 2.0 + pos * seg_w, bar.y + 2.0, seg_w - 4.0, bar.h - 4.0), 6.5 * self.round, C::WHITE.a(0.16));
+        }
         for (i, l) in labels.iter().enumerate() {
             let sr = R::new(bar.x + i as f32 * seg_w, bar.y, seg_w, bar.h);
-            let act = Act::Seg(f, i);
+            let act = act(i);
             self.s.hits.push((sr, act));
             if hovered(self.s, act) && i != sel {
                 self.cv.fill_rrect(sr.inset(2.0, 2.0), 6.5 * self.round, C::WHITE.a(0.05));
@@ -156,7 +168,7 @@ impl Ui<'_, '_> {
         }
     }
 
-    pub(super) fn seg_row(&mut self, cfg: &Config, r: R, label: &str, sub: Option<&str>, labels: &[&str], f: IndexField) {
+    pub(super) fn seg_row(&mut self, cfg: &mut Config, r: R, label: &str, sub: Option<&str>, labels: &[&str], f: IndexField) {
         let lr = R::new(r.x, r.y, r.w, if sub.is_some() { 50.0 } else { 38.0 });
         // The buttons sit below the label, so the description has the whole row to itself.
         self.label_fit(lr.offset(0.0, if sub.is_some() { 0.0 } else { 4.0 }), label, sub, 16.0);
@@ -164,9 +176,9 @@ impl Ui<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stepper(&mut self, cfg: &Config, r: R, label: &str, sub: Option<&str>, f: NumField, step: i32, lo: u32, hi: u32, fmt: &dyn Fn(u32) -> String) {
+    pub(super) fn stepper(&mut self, cfg: &mut Config, r: R, label: &str, sub: Option<&str>, f: NumField, step: i32, lo: u32, hi: u32, fmt: &dyn Fn(u32) -> String) {
         self.label(r, label, sub);
-        let v = *f(&mut cfg.clone());
+        let v = *f(cfg);
         let plus = R::centered(r.right() - 32.0, r.cy(), 28.0, 28.0);
         let value_w = 92.0;
         let value = R::new(plus.x - 4.0 - value_w, r.cy() - 14.0, value_w, 28.0);

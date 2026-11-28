@@ -2,6 +2,8 @@
 //! independent choices (`Look`) that combine freely; the old styles survive as presets that set them.
 //! The pure maths behind them lives here; the drawing is in `lyric_draw`.
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::Config;
 use crate::lrc::Line;
 
@@ -24,10 +26,75 @@ pub const PANEL_ALT_LABELS: [&str; 3] = ["Off", "Romaji", "Translation"];
 pub enum LyricsMode {
     #[default]
     Off,
-    Auto,
+    Custom,
     Outside,
     Inside,
     Both,
+}
+
+/// Every lyric look choice on the Settings page, each an index into its labels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choices {
+    pub place: usize,
+    pub backdrop: usize,
+    pub highlight: usize,
+    pub color: usize,
+    pub size: usize,
+    pub enter: usize,
+    pub fit: usize,
+    pub paused: usize,
+    pub second: usize,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Choices::of(&Config::default())
+    }
+}
+
+impl Choices {
+    pub fn of(c: &Config) -> Choices {
+        Choices {
+            place: c.lyrics_place,
+            backdrop: c.lyrics_backdrop,
+            highlight: c.lyrics_highlight,
+            color: c.lyrics_color,
+            size: c.lyrics_size,
+            enter: c.lyrics_enter,
+            fit: c.lyrics_fit,
+            paused: c.lyrics_paused,
+            second: c.lyrics_second,
+        }
+    }
+
+    pub fn apply(self, c: &mut Config) {
+        c.lyrics_place = self.place;
+        c.lyrics_backdrop = self.backdrop;
+        c.lyrics_highlight = self.highlight;
+        c.lyrics_color = self.color;
+        c.lyrics_size = self.size;
+        c.lyrics_enter = self.enter;
+        c.lyrics_fit = self.fit;
+        c.lyrics_paused = self.paused;
+        c.lyrics_second = self.second;
+    }
+
+    /// Kept inside what the settings offer.
+    fn clamped(self) -> Choices {
+        let last = |labels: &[&str], v: usize| v.min(labels.len() - 1);
+        Choices {
+            place: last(&PLACE_LABELS, self.place),
+            backdrop: last(&BACKDROP_LABELS, self.backdrop),
+            highlight: last(&HIGHLIGHT_LABELS, self.highlight),
+            color: last(&COLOR_LABELS, self.color),
+            size: last(&SIZE_LABELS, self.size),
+            enter: last(&ENTER_LABELS, self.enter),
+            fit: last(&FIT_LABELS, self.fit),
+            paused: last(&PAUSED_LABELS, self.paused),
+            second: last(&SECOND_LABELS, self.second),
+        }
+    }
 }
 
 /// Space between the notch and the pill, and below the pill, so the window has some air around it.
@@ -172,19 +239,24 @@ impl Look {
 impl Config {
     pub fn lyrics_mode(&self) -> LyricsMode {
         if !self.lyrics_pill { LyricsMode::Off }
-        else if self.lyrics_auto_mode { LyricsMode::Auto }
+        else if self.lyrics_custom_mode { LyricsMode::Custom }
         else if self.lyrics_place == 2 { LyricsMode::Both }
         else if self.lyrics_place == 1 { LyricsMode::Inside }
         else { LyricsMode::Outside }
     }
 
     pub fn cycle_lyrics_mode(&mut self) -> LyricsMode {
-        match self.lyrics_mode() {
-            LyricsMode::Auto => { self.lyrics_auto_mode = false; self.lyrics_place = 0; }
-            LyricsMode::Off => { self.lyrics_auto_mode = false; self.lyrics_pill = true; self.lyrics_place = 0; }
-            LyricsMode::Outside => { self.lyrics_auto_mode = false; self.lyrics_place = 1; }
-            LyricsMode::Inside => { self.lyrics_auto_mode = false; self.lyrics_place = 2; }
-            LyricsMode::Both => { self.lyrics_auto_mode = false; self.lyrics_pill = false; }
+        let mode = self.lyrics_mode();
+        self.lyrics_custom_mode = false;
+        match mode {
+            LyricsMode::Custom => self.lyrics_place = 0,
+            LyricsMode::Off => {
+                self.lyrics_pill = true;
+                self.lyrics_place = 0;
+            }
+            LyricsMode::Outside => self.lyrics_place = 1,
+            LyricsMode::Inside => self.lyrics_place = 2,
+            LyricsMode::Both => self.lyrics_pill = false,
         }
         self.lyrics_mode()
     }
@@ -225,9 +297,35 @@ pub fn preset_of(c: &Config) -> usize {
 
 /// Sets the choices a preset stands for; "Custom" leaves them as they are.
 pub fn apply_preset(c: &mut Config) {
-    c.lyrics_selected_preset = c.lyrics_preset;
     if let Some(&(place, backdrop, highlight, color)) = PRESETS.get(c.lyrics_preset) {
         (c.lyrics_place, c.lyrics_backdrop, c.lyrics_highlight, c.lyrics_color) = (place, backdrop, highlight, color);
+    }
+}
+
+/// A change made on the Settings page: one row's value, or a preset. A picked preset is applied
+/// even if the choices already add up to it.
+pub fn settings_edit(c: &mut Config, set: impl Fn(&mut Config)) {
+    // Worked on a copy of the recorded look first, so the record takes exactly what was picked,
+    // even while a quick mode has the current choices set differently.
+    let mut recorded = c.clone();
+    if let Some(look) = c.lyrics_custom {
+        look.apply(&mut recorded);
+    }
+    pick(&mut recorded, &set);
+    c.lyrics_custom = Some(Choices::of(&recorded));
+    pick(c, &set);
+}
+
+fn pick(c: &mut Config, set: &impl Fn(&mut Config)) {
+    // No preset has this number, so any other value afterwards means the preset row was picked.
+    const UNTOUCHED: usize = usize::MAX;
+    let preset = c.lyrics_preset;
+    c.lyrics_preset = UNTOUCHED;
+    set(c);
+    if c.lyrics_preset == UNTOUCHED {
+        c.lyrics_preset = preset;
+    } else {
+        apply_preset(c);
     }
 }
 
@@ -254,7 +352,8 @@ pub fn sanitize(c: &mut Config) {
     c.lyrics_second = c.lyrics_second.min(SECOND_LABELS.len() - 1);
     c.lyrics_panel_alt = c.lyrics_panel_alt.min(PANEL_ALT_LABELS.len() - 1);
     c.lyrics_preset = preset_of(c);
-    c.lyrics_selected_preset = c.lyrics_selected_preset.min(PRESET_LABELS.len() - 1);
+    // Settings from before the record start it with the look they have now.
+    c.lyrics_custom = Some(c.lyrics_custom.map_or_else(|| Choices::of(c), Choices::clamped));
 }
 
 /// How far through line `i` playback is, from 0 to 1. The line is sung over the time its length
@@ -393,35 +492,65 @@ mod tests {
         assert_eq!((c.lyrics_backdrop, c.lyrics_color, c.lyrics_preset), (1, 1, 4));
     }
 
+    fn reload(c: &Config) -> Config {
+        serde_json::from_str::<Config>(&serde_json::to_string(c).unwrap()).unwrap().sanitized()
+    }
+
     #[test]
-    fn auto_mode_applies_settings_preset_and_cycles_cleanly() {
-        let mut c = Config::default();
-        assert_eq!(c.lyrics_mode(), LyricsMode::Outside);
-        // Select Karaoke (preset 3) on the settings.
-        c.lyrics_preset = 3;
-        apply_preset(&mut c);
-        assert_eq!(c.lyrics_selected_preset, 3);
-        assert_eq!(c.lyrics_highlight, 1);
-        assert_eq!(c.lyrics_place, 0);
+    fn custom_brings_back_the_look_set_in_settings() {
+        let mut c = Config::default().sanitized();
+        // A look no preset matches: in the notch, filling word by word, large.
+        settings_edit(&mut c, |c| c.lyrics_place = 1);
+        settings_edit(&mut c, |c| c.lyrics_highlight = 2);
+        settings_edit(&mut c, |c| c.lyrics_size = 2);
+        let mine = Choices::of(&c);
+        assert_eq!(c.lyrics_custom, Some(mine));
+        // Quick modes move the line without touching the record, across restarts.
+        for _ in 0..3 {
+            c.cycle_lyrics_mode();
+            c = reload(&c);
+            assert_eq!(c.lyrics_custom, Some(mine));
+        }
+        c.lyrics_custom_mode = true;
+        c.lyrics_pill = true;
+        c.lyrics_custom.unwrap().apply(&mut c);
+        assert_eq!((c.lyrics_mode(), Choices::of(&c)), (LyricsMode::Custom, mine));
+        assert_eq!(c.cycle_lyrics_mode(), LyricsMode::Outside);
+        assert_eq!(c.lyrics_custom, Some(mine));
+    }
 
-        // Manually change to Inside mode.
+    #[test]
+    fn settings_changes_made_in_a_quick_mode_record_only_what_was_picked() {
+        let mut c = Config::default().sanitized();
+        settings_edit(&mut c, |c| c.lyrics_place = 2);
+        // A quick mode moves the line; then only the colour is changed in Settings.
         c.lyrics_place = 1;
-        c.lyrics_auto_mode = false;
-        assert_eq!(c.lyrics_mode(), LyricsMode::Inside);
+        settings_edit(&mut c, |c| c.lyrics_color = 2);
+        let record = c.lyrics_custom.unwrap();
+        assert_eq!((record.place, record.color, c.lyrics_place), (2, 2, 1));
+        // Picking the placement already on show records it too.
+        settings_edit(&mut c, |c| c.lyrics_place = 1);
+        assert_eq!(c.lyrics_custom.unwrap().place, 1);
+    }
 
-        // Turn on Auto mode: reapplies the selected preset (Karaoke).
-        c.lyrics_auto_mode = true;
-        c.lyrics_preset = c.lyrics_selected_preset;
-        apply_preset(&mut c);
-        assert_eq!(c.lyrics_mode(), LyricsMode::Auto);
-        assert_eq!(c.lyrics_place, 0);
-        assert_eq!(c.lyrics_highlight, 1);
+    #[test]
+    fn a_preset_picked_in_settings_is_recorded() {
+        let mut c = Config::default().sanitized();
+        settings_edit(&mut c, |c| c.lyrics_size = 2);
+        settings_edit(&mut c, |c| c.lyrics_preset = 3);
+        let record = c.lyrics_custom.unwrap();
+        assert_eq!((record.highlight, record.size, c.lyrics_highlight), (1, 2, 1));
+    }
 
-        // Cycling from Auto transitions to Outside.
-        let next = c.cycle_lyrics_mode();
-        assert_eq!(next, LyricsMode::Outside);
-        assert!(!c.lyrics_auto_mode);
-        assert_eq!(c.lyrics_place, 0);
+    #[test]
+    fn earlier_settings_start_the_record_and_auto_reads_as_custom() {
+        let old: Config = serde_json::from_str(r#"{"lyrics_auto_mode": true, "lyrics_color": 2, "lyrics_selected_preset": 3}"#).unwrap();
+        let old = old.sanitized();
+        assert_eq!(old.lyrics_mode(), LyricsMode::Custom);
+        assert_eq!(old.lyrics_custom, Some(Choices::of(&old)));
+        let bad: Config = serde_json::from_str(r#"{"lyrics_custom": {"place": 99, "size": 99}}"#).unwrap();
+        let record = bad.sanitized().lyrics_custom.unwrap();
+        assert_eq!((record.place, record.size), (2, 2));
     }
 
     #[test]

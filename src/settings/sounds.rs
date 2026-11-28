@@ -274,8 +274,7 @@ pub(super) fn act(app: &mut App, action: Action) {
 }
 
 impl Ui<'_, '_> {
-    pub(super) fn sounds(&mut self, c: &Config) {
-        self.title("Sounds");
+    pub(super) fn sounds_sections(&mut self, c: &mut Config) {
         let status = if !c.sounds || c.sound_library.volume == 0 {
             "Sounds are muted"
         } else if c.respect_quiet && crate::quiet::active() {

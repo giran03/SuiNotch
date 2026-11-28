@@ -15,6 +15,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows_numerics::{Matrix3x2, Vector2};
 
 const MEASURE_CACHE_LIMIT: usize = 512;
+const FORMAT_CACHE_LIMIT: usize = 256;
 
 pub const ICON_FONT_FLUENT: PCWSTR = w!("Segoe Fluent Icons");
 pub const ICON_FONT_MDL2: PCWSTR = w!("Segoe MDL2 Assets");
@@ -149,6 +150,8 @@ struct FormatKey {
     wrap: bool,
 }
 
+type MeasureMap = HashMap<(Font, u32, i32), HashMap<String, (f32, f32)>>;
+
 pub struct Gfx {
     pub d2d: ID2D1Factory,
     pub dw: IDWriteFactory,
@@ -157,7 +160,7 @@ pub struct Gfx {
     text_font: PCWSTR,
     display_font: PCWSTR,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
-    measured: RefCell<HashMap<(String, Font, u32, i32), (f32, f32)>>,
+    measured: RefCell<(usize, MeasureMap)>,
 }
 
 impl Gfx {
@@ -180,7 +183,7 @@ impl Gfx {
             let text_font = if has(w!("Segoe UI Variable Text")) { w!("Segoe UI Variable Text") } else { w!("Segoe UI") };
             let display_font =
                 if has(w!("Segoe UI Variable Display")) { w!("Segoe UI Variable Display") } else { w!("Segoe UI") };
-            Ok(Gfx { d2d, dw, wic, icon_font, text_font, display_font, formats: RefCell::new(HashMap::new()), measured: RefCell::new(HashMap::new()) })
+            Ok(Gfx { d2d, dw, wic, icon_font, text_font, display_font, formats: RefCell::new(HashMap::new()), measured: RefCell::new((0, HashMap::new())) })
         }
     }
 
@@ -218,7 +221,11 @@ impl Gfx {
                 let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
                 let _ = f.SetTrimming(&trim, &sign);
             }
-            self.formats.borrow_mut().insert(key, f.clone());
+            let mut formats = self.formats.borrow_mut();
+            if formats.len() >= FORMAT_CACHE_LIMIT {
+                formats.clear();
+            }
+            formats.insert(key, f.clone());
             Some(f)
         }
     }
@@ -229,24 +236,28 @@ impl Gfx {
 
     /// Text extent, cached: buttons and lyric lines are measured on every animation frame.
     pub fn measure(&self, s: &str, font: Font, size: f32, weight: i32) -> (f32, f32) {
-        let key = (s.to_string(), font, (size * 10.0) as u32, weight);
-        if let Some(m) = self.measured.borrow().get(&key) {
-            return *m;
+        let fkey = (font, (size * 10.0) as u32, weight);
+        if let Some(&m) = self.measured.borrow().1.get(&fkey).and_then(|m| m.get(s)) {
+            return m;
         }
         let m = self.measure_uncached(s, font, size, weight);
         let mut cache = self.measured.borrow_mut();
-        if cache.len() >= MEASURE_CACHE_LIMIT {
-            cache.clear();
+        if cache.0 >= MEASURE_CACHE_LIMIT {
+            cache.1.clear();
+            cache.0 = 0;
         }
-        cache.insert(key, m);
+        cache.1.entry(fkey).or_default().insert(s.to_string(), m);
+        cache.0 += 1;
         m
     }
 
     fn measure_uncached(&self, s: &str, font: Font, size: f32, weight: i32) -> (f32, f32) {
         let Some(f) = self.format(font, size, weight, Align::Left, false) else { return (0.0, 0.0) };
-        let wide: Vec<u16> = s.encode_utf16().collect();
+        let mut stack = [0u16; 128];
+        let mut heap = Vec::new();
+        let wide = encode_utf16_buf(s, &mut stack, &mut heap);
         unsafe {
-            let Ok(layout) = self.dw.CreateTextLayout(&wide, &f, 10_000.0, 1000.0) else { return (0.0, 0.0) };
+            let Ok(layout) = self.dw.CreateTextLayout(wide, &f, 10_000.0, 1000.0) else { return (0.0, 0.0) };
             let mut m = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut m).is_err() {
                 return (0.0, 0.0);
@@ -385,16 +396,23 @@ pub struct Canvas<'a> {
     pub rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     opacity_stack: Vec<f32>,
+    /// While set, pure white is drawn in this colour instead (keeping its alpha): how the notch's
+    /// white text and white-alpha fills become dark on light glass.
+    pub ink: Option<C>,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(gfx: &'a Gfx, rt: ID2D1RenderTarget) -> Result<Self> {
         let brush = unsafe { rt.CreateSolidColorBrush(&C::WHITE.d2d(), None)? };
-        Ok(Canvas { gfx, rt, brush, opacity_stack: vec![1.0] })
+        Ok(Canvas { gfx, rt, brush, opacity_stack: vec![1.0], ink: None })
     }
 
     fn paint(&self, c: C) -> &ID2D1SolidColorBrush {
         let alpha = self.opacity_stack.last().copied().unwrap_or(1.0);
+        let c = match self.ink {
+            Some(ink) if c.0 == 1.0 && c.1 == 1.0 && c.2 == 1.0 => C(ink.0, ink.1, ink.2, c.3),
+            _ => c,
+        };
         unsafe { self.brush.SetColor(&c.a(alpha).d2d()) };
         &self.brush
     }
@@ -539,10 +557,12 @@ impl<'a> Canvas<'a> {
             return;
         }
         let Some(f) = self.gfx.format(font, size, weight, align, wrap) else { return };
-        let wide: Vec<u16> = s.encode_utf16().collect();
+        let mut stack = [0u16; 128];
+        let mut heap = Vec::new();
+        let wide = encode_utf16_buf(s, &mut stack, &mut heap);
         unsafe {
             self.rt.DrawText(
-                &wide,
+                wide,
                 &f,
                 &r.d2d(),
                 self.paint(c),
@@ -579,7 +599,7 @@ impl<'a> Canvas<'a> {
         let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
         let geo: Option<ID2D1Geometry> =
             unsafe { self.gfx.d2d.CreateRoundedRectangleGeometry(&rr).ok().and_then(|g| g.cast().ok()) };
-        self.push_layer(geo, opacity);
+        self.push_layer(geo, r.d2d(), opacity);
     }
 
     pub fn push_opacity(&mut self, opacity: f32) {
@@ -597,9 +617,9 @@ impl<'a> Canvas<'a> {
         self.layer_kinds_push(Pushed::Clip);
     }
 
-    fn push_layer(&mut self, geo: Option<ID2D1Geometry>, opacity: f32) {
+    fn push_layer(&mut self, geo: Option<ID2D1Geometry>, bounds: D2D_RECT_F, opacity: f32) {
         let params = D2D1_LAYER_PARAMETERS {
-            contentBounds: D2D_RECT_F { left: -1e6, top: -1e6, right: 1e6, bottom: 1e6 },
+            contentBounds: bounds,
             geometricMask: ManuallyDrop::new(geo),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
@@ -711,6 +731,19 @@ impl PathBuilder {
         }
         self.geo.clone()
     }
+}
+
+fn encode_utf16_buf<'a>(s: &str, stack: &'a mut [u16; 128], heap: &'a mut Vec<u16>) -> &'a [u16] {
+    if s.len() <= stack.len() {
+        let mut n = 0;
+        for u in s.encode_utf16() {
+            stack[n] = u;
+            n += 1;
+        }
+        return &stack[..n];
+    }
+    heap.extend(s.encode_utf16());
+    heap.as_slice()
 }
 
 pub fn dc_render_target(gfx: &Gfx) -> Result<ID2D1DCRenderTarget> {

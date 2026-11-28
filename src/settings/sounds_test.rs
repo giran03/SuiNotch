@@ -20,6 +20,7 @@ fn fixture() -> App {
         page: SOUNDS_PAGE,
         scroll: Spring::new(0.0, 0.32, 1.0),
         content_h: 0.0,
+        outline: Vec::new(),
         hits: Vec::new(),
         hover: None,
         pressed: None,
@@ -32,6 +33,10 @@ fn fixture() -> App {
         confirm_reset: false,
         sound: State::default(),
         corners: usize::MAX,
+        anim_running: false,
+        mouse_tracked: false,
+        drag: None,
+        scroll_drag: None,
         mouse: (-1.0, -1.0),
         last: Instant::now(),
         scale: 1.0,
@@ -91,9 +96,10 @@ fn snapshot(app: &mut App, name: &str, scale: f32) {
         let mut cv = Canvas::new(&gfx, rt.clone()).unwrap();
         cv.clear(BG);
         s.hits.clear();
-        super::super::draw_sidebar(&cv, &mut s, 1.0);
-        let mut ui = Ui { cv: &mut cv, s: &mut s, y: 0.0, x: SIDEBAR + 28.0, w: W - SIDEBAR - 56.0, row_index: 0, moving: false, dt: 0.016, round: 1.0 };
+        s.outline.clear();
+        let mut ui = Ui { cv: &mut cv, s: &mut s, y: 0.0, x: SIDEBAR + CONTENT_PAD, w: W - SIDEBAR - CONTENT_PAD * 2.0, row_index: 0, moving: false, dt: 0.016, round: 1.0, page_start: 0.0 };
         ui.page(app);
+        super::super::draw_sidebar(&cv, &mut s, 1.0, C::hex(app.cfg.accent_rgb()));
         super::super::draw_title_buttons(&cv, &mut s);
         rt.EndDraw(None, None).unwrap();
         let path = config::data_dir().join(format!("{name}-{scale}.png"));
@@ -238,7 +244,7 @@ fn about_debug_previews_render_and_dispatch() {
     let mut app = fixture();
     std::fs::create_dir_all(config::data_dir()).unwrap();
     app.settings.as_mut().unwrap().page = ABOUT_PAGE;
-    app.settings.as_mut().unwrap().side_sel.snap(ABOUT_PAGE as f32);
+    app.settings.as_mut().unwrap().side_sel.snap(nav_pos(ABOUT_PAGE) as f32);
     snapshot(&mut app, "about-debug-initial", 1.0);
     let s = app.settings.as_mut().unwrap();
     let row = s.hits.iter().find(|(_, a)| *a == Act::DebugUpdates).unwrap().0;
@@ -255,6 +261,88 @@ fn about_debug_previews_render_and_dispatch() {
     super::super::act(&mut app, Act::DebugNotice);
     assert!(app.notch.notice.as_ref().unwrap().0.contains("Test notification"));
     assert_eq!(app.cfg, original);
+    unsafe {
+        DestroyWindow(app.settings.take().unwrap().hwnd).unwrap();
+        DestroyWindow(app.notch.hwnd).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "native graphics; requires isolated APPDATA ending in sound-test"]
+fn glass_notch_and_settings_render() {
+    use crate::glass::{Preset, Style};
+    let mut app = fixture();
+    // The renders use a made-up backdrop; nothing here may capture the real screen.
+    app.cfg.liquid.live = crate::glass::LiveMode::Off;
+    std::fs::create_dir_all(config::data_dir()).unwrap();
+    // The Glass page, at the top and scrolled through.
+    app.settings.as_mut().unwrap().page = GLASS_PAGE;
+    app.settings.as_mut().unwrap().side_sel.snap(nav_pos(GLASS_PAGE) as f32);
+    for (i, scroll) in [0.0, 440.0, 900.0, 1360.0, 1820.0].into_iter().enumerate() {
+        app.settings.as_mut().unwrap().scroll.snap(scroll);
+        snapshot(&mut app, &format!("glass-settings-{i}"), 1.0);
+    }
+    app.settings.as_mut().unwrap().scroll.snap(0.0);
+    super::super::act(&mut app, Act::Choice(crate::settings::glass::Choice::Style, Style::Black.index()));
+    assert_eq!(app.cfg.liquid.style, Style::Black);
+    snapshot(&mut app, "glass-settings-solid", 1.0);
+    super::super::act(&mut app, Act::Choice(crate::settings::glass::Choice::Style, 0));
+    super::super::act(&mut app, Act::Choice(crate::settings::glass::Choice::Preset, 2));
+    assert_eq!(app.cfg.liquid.preset, Preset::Prism);
+    let saved: Config = config::load_json("config.json");
+    assert_eq!(saved.liquid, app.cfg.liquid);
+    super::super::act(&mut app, Act::GlassReset);
+    assert!(app.cfg.liquid.is_default_glass());
+
+    // The notch over a colourful backdrop and a white one, in every style and a few presets.
+    let colourful = |x: u32, y: u32| {
+        let stripe = ((x / 40 + y / 40) % 2) as u8 * 60;
+        [(255 - x * 255 / 1600) as u8, (60 + stripe), (x * 255 / 1600) as u8, 255]
+    };
+    let bright = |x: u32, _: u32| if (x / 60) % 2 == 0 { [250, 250, 250, 255] } else { [225, 232, 238, 255] };
+    for (wall_name, white) in [("colour", false), ("bright", true)] {
+        if white {
+            crate::glass::host::test_wallpaper(&mut app, bright);
+        } else {
+            crate::glass::host::test_wallpaper(&mut app, colourful);
+        }
+        let looks: [(&str, Style, Preset); 6] = [
+            ("liquid", Style::LiquidGlass, Preset::None),
+            ("prism", Style::LiquidGlass, Preset::Prism),
+            ("frost", Style::LiquidGlass, Preset::Frost),
+            ("midnight", Style::Midnight, Preset::None),
+            ("black", Style::Black, Preset::None),
+            ("white", Style::White, Preset::None),
+        ];
+        for (name, style, preset) in looks {
+            app.cfg.liquid.style = style;
+            app.cfg.liquid.apply_preset(preset);
+            for notch_style in 0..3 {
+                app.cfg.notch_style = notch_style;
+                for open in [false, true] {
+                    app.notch.expanded = open;
+                    app.notch.page = crate::notch::Page::Water;
+                    let path = config::data_dir().join(format!("notch-{wall_name}-{name}-{notch_style}-{}.png", if open { "open" } else { "closed" }));
+                    crate::notch::glass_snapshot(&mut app, &path, 1.5).unwrap();
+                }
+            }
+        }
+    }
+    // The lyric pill as a second glass capsule, fully out and half way out.
+    crate::glass::host::test_wallpaper(&mut app, colourful);
+    app.cfg.liquid = crate::glass::Settings { live: crate::glass::LiveMode::Off, ..Default::default() };
+    app.cfg.liquid.droplet = true;
+    app.cfg.lyrics_pill = true;
+    app.cfg.lyrics_place = 0;
+    app.cfg.lyrics_backdrop = 0;
+    app.cfg.notch_style = 1;
+    app.notch.expanded = false;
+    let info = crate::events::MediaInfo { title: "A song".into(), artist: "SuiNotch".into(), app_id: "Spotify.exe".into(), playing: true, position_ms: 2500, duration_ms: 60000, sources: 1, ..Default::default() };
+    app.media = Some(crate::app::Media { info, at: Instant::now() });
+    app.lyrics_key = app.media.as_ref().unwrap().info.track_key();
+    app.lyrics = vec![crate::lrc::Line { at_ms: 0, text: "A line of the song, as it is sung".into() }];
+    crate::notch::lyrics_snapshot(&mut app, &config::data_dir().join("pill-glass.png"), 1.5).unwrap();
+    assert!(app.notch.pill_alpha.value > 0.5);
     unsafe {
         DestroyWindow(app.settings.take().unwrap().hwnd).unwrap();
         DestroyWindow(app.notch.hwnd).unwrap();

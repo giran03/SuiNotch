@@ -217,15 +217,21 @@ pub fn remove(key: u64) {
     let _ = std::fs::remove_file(path(key));
 }
 
+static WRITE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Writes through a temporary file, so a crash mid-write never leaves half an entry (and a lost pin).
 fn write(key: u64, entry: &Entry) {
     let Ok(text) = serde_json::to_string(entry) else { return };
-    let tmp = path(key).with_extension("tmp");
+    let n = WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir().join(format!("{key:016x}.{}.{n}.tmp", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(dir()).and_then(|_| std::fs::write(&tmp, text)).and_then(|_| std::fs::rename(&tmp, path(key))) {
+        let _ = std::fs::remove_file(&tmp);
         crate::log(&format!("cannot cache lyrics: {e}"));
         return;
     }
-    prune();
+    if n.is_multiple_of(16) {
+        prune();
+    }
 }
 
 /// Files in the cache, oldest first.
@@ -252,7 +258,12 @@ fn prune() {
 }
 
 pub fn count() -> usize {
-    files().len()
+    std::fs::read_dir(dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .count()
 }
 
 /// Deletes every cached song; returns how many there were.

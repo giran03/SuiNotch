@@ -19,20 +19,20 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn of(app: &App) -> Context {
+    fn for_audio(app: &App, need_audio: bool) -> Context {
         Context {
             lyrics_mode: app.cfg.lyrics_mode(),
             recent_view: app.notch.recent_view,
             panel_alt: app.cfg.lyrics_panel_alt,
-            muted: app.audio.as_ref().is_some_and(|a| a.get().1),
-            audio_target: app.audio.as_ref().filter(|a| !a.is_master()).map(|a| a.target_name()),
+            muted: need_audio && app.audio.as_ref().is_some_and(|a| a.get().1),
+            audio_target: if need_audio { app.audio.as_ref().filter(|a| !a.is_master()).map(|a| a.target_name()) } else { None },
             lyrics_kept: app.lyric_request.pinned,
         }
     }
 }
 
 pub fn text(app: &App, hit: Hit) -> Option<String> {
-    describe(hit, &Context::of(app))
+    describe(hit, &Context::for_audio(app, hit == Hit::Volume))
 }
 
 /// What to say about a button, or None when it needs no explanation.
@@ -41,7 +41,7 @@ pub fn describe(hit: Hit, ctx: &Context) -> Option<String> {
         Hit::PageDot(page) => page.label(),
         Hit::Source => "Switch to the next player",
         Hit::LyricsToggle => match ctx.lyrics_mode {
-            LyricsMode::Auto => "Lyrics auto; click to show outside",
+            LyricsMode::Custom => "Custom lyrics; click to show outside",
             LyricsMode::Off => "Lyrics off; click to show outside",
             LyricsMode::Outside => "Lyrics outside; click to show inside",
             LyricsMode::Inside => "Lyrics inside; click to show both",
@@ -50,6 +50,7 @@ pub fn describe(hit: Hit, ctx: &Context) -> Option<String> {
         Hit::RecentToggle if ctx.recent_view => "Hide recently played",
         Hit::RecentToggle => "Recently played",
         Hit::LyricsEarlier => "Show lyrics earlier",
+        Hit::LyricsRetry => "Search for these lyrics again",
         Hit::LyricsLater => "Show lyrics later",
         Hit::LyricsAlt => match ctx.panel_alt {
             0 => "Show romaji or a translation",
@@ -116,8 +117,8 @@ mod tests {
         assert_eq!(describe(Hit::LyricsToggle, &off).as_deref(), Some("Lyrics off; click to show outside; right-click for all modes"));
         let outside = Context { lyrics_mode: LyricsMode::Outside, ..Context::default() };
         assert_eq!(describe(Hit::LyricsToggle, &outside).as_deref(), Some("Lyrics outside; click to show inside; right-click for all modes"));
-        let auto = Context { lyrics_mode: LyricsMode::Auto, ..Context::default() };
-        assert_eq!(describe(Hit::LyricsToggle, &auto).as_deref(), Some("Lyrics auto; click to show outside; right-click for all modes"));
+        let custom = Context { lyrics_mode: LyricsMode::Custom, ..Context::default() };
+        assert_eq!(describe(Hit::LyricsToggle, &custom).as_deref(), Some("Custom lyrics; click to show outside; right-click for all modes"));
         assert_eq!(describe(Hit::Volume, &on).as_deref(), Some("Unmute; right-click to choose audio source"));
         assert_eq!(describe(Hit::Volume, &off).as_deref(), Some("Mute; right-click to choose audio source"));
         let custom = Context { audio_target: Some("Spotify".into()), ..Context::default() };

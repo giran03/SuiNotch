@@ -76,7 +76,7 @@ impl Mascot {
             }
         }
         let moving = self.look.step(dt) | self.squash.step(dt);
-        moving || self.mood != Mood::Awake || self.blinking()
+        moving || matches!(self.mood, Mood::Waving | Mood::Cheering) || self.blinking()
     }
 
     fn set_mood(&mut self, mood: Mood) {
