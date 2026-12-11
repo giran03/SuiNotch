@@ -40,6 +40,30 @@ impl Ui<'_, '_> {
         self.y += 48.0;
     }
 
+    pub(super) fn switcher(&mut self, tabs: &[(&str, Act)], active: usize) {
+        if tabs.is_empty() {
+            return;
+        }
+        let bar = R::new(self.x, self.y - 4.0, self.w, 34.0);
+        self.cv.fill_rrect(bar, 10.0 * self.round, CARD);
+        self.cv.stroke_rrect(bar, 10.0 * self.round, C::WHITE.a(0.05), 1.0);
+        let sw = bar.w / tabs.len() as f32;
+        for (i, &(label, act)) in tabs.iter().enumerate() {
+            let sr = R::new(bar.x + i as f32 * sw, bar.y, sw, bar.h);
+            let on = i == active;
+            if !on {
+                self.s.hits.push((sr, act));
+            }
+            if on {
+                self.cv.fill_rrect(sr.inset(3.0, 3.0), 8.0 * self.round, C::WHITE.a(0.14));
+            } else if hovered(self.s, act) {
+                self.cv.fill_rrect(sr.inset(3.0, 3.0), 8.0 * self.round, C::WHITE.a(0.05));
+            }
+            self.cv.text(label, sr, 12.5, if on { 650 } else { 500 }, if on { C::WHITE } else { DIM }, Align::Center);
+        }
+        self.y += 42.0;
+    }
+
     pub(super) fn section(&mut self, label: &str) {
         self.s.outline.push((label.to_string(), (self.y - self.page_start).max(0.0)));
         self.cv.text(label, R::new(self.x + 4.0, self.y, self.w, 18.0), 12.5, 600, C::WHITE.a(0.62), Align::Left);

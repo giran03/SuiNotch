@@ -214,52 +214,71 @@ impl Ui<'_, '_> {
         let no_glass = if !s.is_glass() { Some("Requires the Liquid Glass style") } else { None };
         let no_surface = no_glass.or((!status.transparency).then_some("Windows transparency effects are off"));
 
+        let is_glass = s.style == Style::LiquidGlass;
         self.section("Surface & glass");
-        let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SEG]);
-        self.choice(c, r[0], "Surface style", "Liquid Glass bends what is behind the notch; the others are solid", Choice::Style, None);
-        let no_live = no_surface.or(status.no_hardware.then_some("No graphics device: live capture is unavailable"));
-        self.choice(c, r[1], "Live capture", "Off uses the wallpaper. Auto goes live while the notch is open", Choice::Live, no_live);
-        let no_rate = no_live.or((s.live == LiveMode::Off).then_some("Turn on Live capture first"));
-        self.choice(c, r[2], "Capture rate", "On battery, capture is limited to 30 fps", Choice::Fps, no_rate);
-        self.note("Live capture uses the graphics card and stays on this PC. While it runs, the notch is left out of screenshots and recordings.", 36.0);
+        if is_glass {
+            let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SEG]);
+            self.choice(c, r[0], "Surface style", "Liquid Glass bends what is behind the notch; the others are solid", Choice::Style, None);
+            let no_live = no_surface.or(status.no_hardware.then_some("No graphics device: live capture is unavailable"));
+            self.choice(c, r[1], "Live capture", "Off uses the wallpaper. Auto goes live while the notch is open", Choice::Live, no_live);
+            let no_rate = no_live.or((s.live == LiveMode::Off).then_some("Turn on Live capture first"));
+            self.choice(c, r[2], "Capture rate", "On battery, capture is limited to 30 fps", Choice::Fps, no_rate);
+            self.note("Live capture uses the graphics card and stays on this PC. While it runs, the notch is left out of screenshots and recordings.", 36.0);
 
-        self.section("Optical presets");
-        let r = self.card(&[ROW_SEG, ROW_SUB]);
-        self.choice(c, r[0], "Optical presets", "Quick starting points; changing a slider switches to Custom", Choice::Preset, no_glass);
-        let spare = s.is_default_glass();
-        self.dimmed(no_glass.is_some() || spare, |ui| {
-            let sub = no_glass.unwrap_or(if spare { "Already using the default glass settings" } else { "Put the sliders back to the style's own values" });
-            ui.button(r[1], "Reset glass", Some(sub), "Reset to style", Act::GlassReset, false);
-        });
+            self.section("Optical presets");
+            let r = self.card(&[ROW_SEG, ROW_SUB]);
+            self.choice(c, r[0], "Optical presets", "Quick starting points; changing a slider switches to Custom", Choice::Preset, no_glass);
+            let spare = s.is_default_glass();
+            self.dimmed(no_glass.is_some() || spare, |ui| {
+                let sub = no_glass.unwrap_or(if spare { "Already using the default glass settings" } else { "Put the sliders back to the style's own values" });
+                ui.button(r[1], "Reset glass", Some(sub), "Reset to style", Act::GlassReset, false);
+            });
 
-        self.section("Refraction and optics");
-        let knobs = [Knob::Frost, Knob::Ior, Knob::Dispersion, Knob::Thickness, Knob::Bezel, Knob::Rim, Knob::LightAngle, Knob::Reflection, Knob::HoverLift];
-        let r = self.card(&[ROW_SLIDER; 9]);
-        for (row, k) in r.into_iter().zip(knobs) {
-            let off = no_glass.or((k == Knob::HoverLift && !status.animations).then_some("Windows animation effects are off"));
-            self.slider(c, row, k, off);
+            self.section("Tint and gradient");
+            let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SWATCHES, ROW_SEG, ROW_SWATCHES, ROW_SLIDER, ROW_SLIDER, ROW_SLIDER]);
+            self.choice(c, r[0], "Gradient presets", "Quick two-tone glass tints", Choice::Gradient, no_glass);
+            self.choice(c, r[1], "Primary tint", "Auto follows the style", Choice::Tint, no_glass);
+            self.swatches(c, r[2], "Primary tint colour", Paint::Tint, no_glass);
+            self.choice(c, r[3], "Gradient colour 2", "Blends across the notch with the primary tint", Choice::Tint2, no_glass);
+            self.swatches(c, r[4], "Second tint colour", Paint::Tint2, no_glass);
+            let no_angle = no_glass.or(s.overrides.tint_color2.is_none().then_some("Pick a Gradient colour 2 first"));
+            self.slider(c, r[5], Knob::GradientAngle, no_angle);
+            self.slider(c, r[6], Knob::TintOpacity, no_glass);
+            self.slider(c, r[7], Knob::Saturation, no_glass);
+            self.note("The tint is raised a little while the notch is open, and over bright or dark backdrops, so text stays readable.", 22.0);
+
+            self.section("Fine-tuning");
+            let fine_open = self.s.glass_fine_tuning;
+            let r = self.card(&[ROW_SUB]);
+            self.button(
+                r[0],
+                "Show fine-tuning",
+                Some("Refraction, frost, bezel, reflection, depth and grain sliders"),
+                if fine_open { "Hide" } else { "Show" },
+                Act::ToggleGlassFine,
+                false,
+            );
+            if fine_open {
+                self.section("Refraction and optics");
+                let knobs = [Knob::Frost, Knob::Ior, Knob::Dispersion, Knob::Thickness, Knob::Bezel, Knob::Rim, Knob::LightAngle, Knob::Reflection, Knob::HoverLift];
+                let r = self.card(&[ROW_SLIDER; 9]);
+                for (row, k) in r.into_iter().zip(knobs) {
+                    let off = no_glass.or((k == Knob::HoverLift && !status.animations).then_some("Windows animation effects are off"));
+                    self.slider(c, row, k, off);
+                }
+
+                self.section("Surface and depth");
+                let r = self.card(&[ROW_SLIDER; 3]);
+                let no_shadow = (!c.shadow).then_some("Turn on Shadow under Appearance");
+                self.slider(c, r[0], Knob::Shadow, no_shadow);
+                let no_merge = no_glass.or((!status.pill_is_capsule).then_some("Needs a lyric pill below the notch, not album tinted"));
+                self.slider(c, r[1], Knob::SmoothK, no_merge);
+                self.slider(c, r[2], Knob::Grain, no_glass);
+            }
+        } else {
+            let r = self.card(&[ROW_SEG]);
+            self.choice(c, r[0], "Surface style", "Liquid Glass bends what is behind the notch; the others are solid", Choice::Style, None);
         }
-
-        self.section("Tint and gradient");
-        let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SWATCHES, ROW_SEG, ROW_SWATCHES, ROW_SLIDER, ROW_SLIDER, ROW_SLIDER]);
-        self.choice(c, r[0], "Gradient presets", "Quick two-tone glass tints", Choice::Gradient, no_glass);
-        self.choice(c, r[1], "Primary tint", "Auto follows the style", Choice::Tint, no_glass);
-        self.swatches(c, r[2], "Primary tint colour", Paint::Tint, no_glass);
-        self.choice(c, r[3], "Gradient colour 2", "Blends across the notch with the primary tint", Choice::Tint2, no_glass);
-        self.swatches(c, r[4], "Second tint colour", Paint::Tint2, no_glass);
-        let no_angle = no_glass.or(s.overrides.tint_color2.is_none().then_some("Pick a Gradient colour 2 first"));
-        self.slider(c, r[5], Knob::GradientAngle, no_angle);
-        self.slider(c, r[6], Knob::TintOpacity, no_glass);
-        self.slider(c, r[7], Knob::Saturation, no_glass);
-        self.note("The tint is raised a little while the notch is open, and over bright or dark backdrops, so text stays readable.", 22.0);
-
-        self.section("Surface and depth");
-        let r = self.card(&[ROW_SLIDER; 3]);
-        let no_shadow = (!c.shadow).then_some("Turn on Shadow under Appearance");
-        self.slider(c, r[0], Knob::Shadow, no_shadow);
-        let no_merge = no_glass.or((!status.pill_is_capsule).then_some("Needs a lyric pill below the notch, not album tinted"));
-        self.slider(c, r[1], Knob::SmoothK, no_merge);
-        self.slider(c, r[2], Knob::Grain, no_glass);
 
         self.section("Text on the notch");
         let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SWATCHES]);

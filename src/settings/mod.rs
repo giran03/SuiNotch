@@ -50,9 +50,9 @@ pub const DIAG_PAGE: usize = 16;
 pub const DEV_PAGE: usize = 17;
 /// The sidebar's order, by page. About is last, pinned to the bottom.
 #[cfg(not(debug_assertions))]
-const NAV: [usize; 10] = [0, 1, CUSTOMIZE_PAGE, 2, 3, 4, 8, SOUNDS_PAGE, CHANGELOG_PAGE, ABOUT_PAGE];
+const NAV: [usize; 7] = [0, 1, CUSTOMIZE_PAGE, 2, 3, SOUNDS_PAGE, ABOUT_PAGE];
 #[cfg(debug_assertions)]
-const NAV: [usize; 11] = [0, 1, CUSTOMIZE_PAGE, 2, 3, 4, 8, SOUNDS_PAGE, CHANGELOG_PAGE, DEV_PAGE, ABOUT_PAGE];
+const NAV: [usize; 8] = [0, 1, CUSTOMIZE_PAGE, 2, 3, SOUNDS_PAGE, DEV_PAGE, ABOUT_PAGE];
 /// Longest text the search box takes.
 const MAX_QUERY_CHARS: usize = 40;
 pub const DEVELOPER: &str = "CafeTako";
@@ -92,7 +92,7 @@ struct Category {
 const CATEGORIES: [Category; 16] = [
     Category { name: "General", glyph: icon::SETTINGS, tile: 0x8E8E93 },
     Category { name: "Display", glyph: icon::DISPLAY, tile: 0x5E5CE6 },
-    Category { name: "Appearance & Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
+    Category { name: "Appearance", glyph: icon::COLOR, tile: 0x3BA7FF },
     Category { name: "Music & lyrics", glyph: icon::MUSIC, tile: 0xFF375F },
     Category { name: "Productivity", glyph: icon::CHECK, tile: 0x30B85A },
     Category { name: "Calendar", glyph: icon::CALENDAR, tile: 0xFF453A },
@@ -105,14 +105,14 @@ const CATEGORIES: [Category; 16] = [
     Category { name: "About", glyph: icon::INFO, tile: 0x636366 },
     Category { name: "Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
     Category { name: "Updates", glyph: '\u{E777}', tile: 0x0A84FF },
-    Category { name: "Page Layout", glyph: '\u{E8A9}', tile: 0x30D158 },
+    Category { name: "Pages & Layout", glyph: '\u{E8A9}', tile: 0x30D158 },
 ];
 
 #[cfg(debug_assertions)]
 const CATEGORIES: [Category; 18] = [
     Category { name: "General", glyph: icon::SETTINGS, tile: 0x8E8E93 },
     Category { name: "Display", glyph: icon::DISPLAY, tile: 0x5E5CE6 },
-    Category { name: "Appearance & Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
+    Category { name: "Appearance", glyph: icon::COLOR, tile: 0x3BA7FF },
     Category { name: "Music & lyrics", glyph: icon::MUSIC, tile: 0xFF375F },
     Category { name: "Productivity", glyph: icon::CHECK, tile: 0x30B85A },
     Category { name: "Calendar", glyph: icon::CALENDAR, tile: 0xFF453A },
@@ -125,7 +125,7 @@ const CATEGORIES: [Category; 18] = [
     Category { name: "About", glyph: icon::INFO, tile: 0x636366 },
     Category { name: "Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
     Category { name: "Updates", glyph: '\u{E777}', tile: 0x0A84FF },
-    Category { name: "Page Layout", glyph: '\u{E8A9}', tile: 0x30D158 },
+    Category { name: "Pages & Layout", glyph: '\u{E8A9}', tile: 0x30D158 },
     Category { name: "Diagnostics", glyph: icon::INFO, tile: 0x636366 },
     Category { name: "Dev", glyph: '\u{EC7A}', tile: 0xFF9F0A },
 ];
@@ -134,9 +134,9 @@ const CATEGORIES: [Category; 18] = [
 fn nav_pos(page: usize) -> usize {
     let canonical = match page {
         GLASS_PAGE => 2,
-        5..=7 => 4,
-        9 => 8,
+        4..=9 => CUSTOMIZE_PAGE,
         10 => SOUNDS_PAGE,
+        CHANGELOG_PAGE | DIAG_PAGE => ABOUT_PAGE,
         _ => page,
     };
     NAV.iter().position(|p| *p == canonical).unwrap_or(NAV.len() - 1)
@@ -151,6 +151,9 @@ type PrefIndexField = fn(&mut crate::page_cfg::PagePrefs) -> &mut usize;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Act {
     OpenCustomize(crate::notch::Page),
+    PagesTab(usize),
+    HudTab(usize),
+    ToggleGlassFine,
     CustomPageTab(crate::notch::Page),
     CustomPagePreset(crate::notch::Page, usize),
     CustomPageReset(crate::notch::Page),
@@ -252,6 +255,9 @@ pub struct SettingsWindow {
     hwnd: HWND,
     rt: Option<ID2D1HwndRenderTarget>,
     page: usize,
+    pages_tab: usize,
+    hud_tab: usize,
+    glass_fine_tuning: bool,
     custom_page: crate::notch::Page,
     scroll: Spring,
     outline_scroll: Spring,
@@ -326,6 +332,9 @@ pub fn open(page: Option<usize>) {
             hwnd,
             rt: None,
             page,
+            pages_tab: 0,
+            hud_tab: 0,
+            glass_fine_tuning: false,
             custom_page: crate::notch::Page::Music,
             scroll: Spring::new(0.0, 0.32, 1.0),
             outline_scroll: Spring::new(0.0, 0.2, 1.0),
@@ -774,6 +783,10 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let vk = VIRTUAL_KEY(wparam.0 as u16);
             let s = app.settings.as_mut()?;
             match vk {
+                VK_F if unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 } => {
+                    s.search_focused = true;
+                    invalidate(s);
+                }
                 VK_ESCAPE if !s.query.is_empty() || s.search_focused => {
                     s.query.clear();
                     s.search_focused = false;
@@ -907,6 +920,14 @@ fn act(app: &mut App, a: Act) {
             }
             let snapshot = (p == DIAG_PAGE).then(|| diag::snapshot(app));
             if let Some(s) = app.settings.as_mut() {
+                if p == 10 {
+                    s.hud_tab = 0;
+                } else if p == SOUNDS_PAGE {
+                    s.hud_tab = 1;
+                }
+                if matches!(a, Act::Found(_)) && p == CUSTOMIZE_PAGE {
+                    s.pages_tab = if sub.is_some() { 1 } else { 0 };
+                }
                 s.page = p;
                 if let Some(cp) = sub {
                     s.custom_page = cp;
@@ -921,10 +942,36 @@ fn act(app: &mut App, a: Act) {
             }
             return;
         }
+        Act::PagesTab(t) => {
+            if let Some(s) = app.settings.as_mut() {
+                s.pages_tab = t.min(1);
+                s.scroll.snap(0.0);
+                s.outline_scroll.snap(0.0);
+                invalidate(s);
+            }
+            return;
+        }
+        Act::HudTab(t) => {
+            if let Some(s) = app.settings.as_mut() {
+                s.hud_tab = t.min(1);
+                s.scroll.snap(0.0);
+                s.outline_scroll.snap(0.0);
+                invalidate(s);
+            }
+            return;
+        }
+        Act::ToggleGlassFine => {
+            if let Some(s) = app.settings.as_mut() {
+                s.glass_fine_tuning = !s.glass_fine_tuning;
+                invalidate(s);
+            }
+            return;
+        }
         Act::OpenCustomize(p) | Act::CustomPageTab(p) => {
             if let Some(s) = app.settings.as_mut() {
                 s.sound.leave();
                 s.page = CUSTOMIZE_PAGE;
+                s.pages_tab = 1;
                 s.custom_page = p;
                 s.query.clear();
                 s.scroll.snap(0.0);

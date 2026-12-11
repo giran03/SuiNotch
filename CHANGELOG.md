@@ -15,13 +15,24 @@ All notable changes to SuiNotch. Newest first.
 - **Closed-notch gestures**: Scroll on the closed notch to adjust master volume, horizontal-scroll or Shift+scroll to skip tracks, and middle-click to play/pause or toggle an active focus timer.
 - **Click-to-open & stay-open modes**: Added **Click to open** (off by default) and **Keep open when pointer leaves** under Display settings.
 - **Custom tab order, compact bar, fonts & density**: Reorder notch tabs by dragging their grip handle (with a drop-target skeleton and smooth spring animations) or using the arrow buttons, enable **Compact tab bar** to hide idle/empty tabs, and pick a **Font family** and **UI density** under Appearance & Glass.
+- **Per-page customization**: Customize layout, visible data, and text density for all 12 notch pages under **Pages & Layout**, with **Minimal**, **Balanced**, and **Detailed** presets, live notch preview, and per-page reset.
+- **Pin open state**: Pin the notch open from the header pin icon or Settings so it stays expanded even when the pointer leaves or Settings opens.
+- **Free Move & screen edge anchors**: Enable **Free Move** to drag the floating island anywhere, snap to preset screen edges and corners (or hold `Alt` while dragging to bypass snapping), and pick positions from Display settings or the notch context menu.
+- **Vertical side-edge mode**: Placing the notch on the left or right edge switches to a vertical capsule, vertical navigation rail, portrait page layouts, 2-column Shelf/Clipboard galleries, and vertical HUD/alert popups.
+- **Notch right-click menu**: Quick access to **Open Settings**, **Live Glass**, **Pin notch**, **Free Move**, and grouped screen position presets.
+- **Settings shortcuts & polish**: Press `Ctrl+F` in Settings to focus the search bar (with an active focus indicator), plus a vertical scrollbar on the **On this page** outline.
 
 ### Changed
 - Notch buttons, progress bars, and active controls dynamically follow the playing song's cover colour when synced glass colours are enabled.
+- Added subtle text drop shadow support for improved legibility over bright or dynamic backdrops.
+- Simplified the Settings sidebar by merging **Productivity** and **Shelf & Clipboard** into each page's **Pages & Layout** view, and moved **Position & snap** under **Display**.
 
 ### Fixed
 - Turning off the **Music** tab in General settings now hides lyrics (both inside and below the notch), now-playing closed-notch displays, artwork glow, and background lyric searches.
 - Fixed button, icon, and text contrast on light glass and bright album covers—including the Play/Pause button and dark floating popups (volume flyout and lyric tools)—so icons never appear dark-on-dark or light-on-light.
+- Fixed Live Glass capture glitches when dragging the notch across the screen, and removed corner selection outlines during drag.
+- Fixed centered karaoke lyric highlighting, monitor-bounds clamping for notifications, and text/button overlaps in vertical mode across To-do, Clock, Stats, and Calendar pages.
+- Improved notch tab-switching responsiveness and overall animation smoothness.
 
 ## [1.0.9] - 2026-11-28
 

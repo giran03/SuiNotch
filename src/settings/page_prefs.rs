@@ -5,11 +5,15 @@ use crate::notch::Page;
 use crate::page_cfg::PRESET_LABELS;
 
 impl Ui<'_, '_> {
-    pub(super) fn page_prefs(&mut self, cfg: &mut Config) {
-        self.title("Page Layout");
-        self.page_selector_strip(cfg);
+    pub(super) fn page_prefs_body(&mut self, app: &mut App) {
+        self.page_selector_strip(&app.cfg);
 
         let page = self.s.custom_page;
+        let cal_len = app.calendar.len();
+        let cal_synced = app.calendar_synced;
+        let shelf_count = app.shelf.items.len();
+        let clips_count = app.clips.items.len();
+        let cfg = &mut app.cfg;
         let page_title = format!("{}  ·  Customize", page.label());
         self.section(&page_title);
         let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB]);
@@ -33,10 +37,10 @@ impl Ui<'_, '_> {
             Page::Music => self.prefs_music(cfg),
             Page::Timer => self.prefs_focus(cfg),
             Page::Water => self.prefs_water(cfg),
-            Page::Shelf => self.prefs_shelf(cfg),
-            Page::Clipboard => self.prefs_clipboard(cfg),
+            Page::Shelf => self.prefs_shelf(cfg, shelf_count),
+            Page::Clipboard => self.prefs_clipboard(cfg, clips_count),
             Page::Todo => self.prefs_todo(cfg),
-            Page::Calendar => self.prefs_calendar(cfg),
+            Page::Calendar => self.prefs_calendar(cfg, cal_len, cal_synced, &app.calendar_error),
             Page::Stats => self.prefs_stats(cfg),
             Page::System => self.prefs_system(cfg),
             Page::Mixer => self.prefs_mixer(cfg),
@@ -117,6 +121,18 @@ impl Ui<'_, '_> {
         self.pref_toggle(cfg, r[4], "Show elapsed time", Some("Display elapsed time instead of remaining on Pomodoro and Timer"), |p| &mut p.focus.show_elapsed);
         self.pref_choices(cfg, r[5], "Stopwatch lap rows", None, &[("3 laps", 3), ("4 laps", 4), ("5 laps", 5)], |p| &mut p.focus.lap_rows);
         self.pref_toggle(cfg, r[6], "Show cumulative lap total", None, |p| &mut p.focus.show_lap_total);
+
+        self.section("Pomodoro");
+        let mins = |v: u32| format!("{v} min");
+        let r = self.card(&[ROW, ROW, ROW, ROW]);
+        self.stepper(cfg, r[0], "Focus", None, |c| &mut c.focus_min, 5, 5, 120, &mins);
+        self.stepper(cfg, r[1], "Short break", None, |c| &mut c.short_break_min, 1, 1, 30, &mins);
+        self.stepper(cfg, r[2], "Long break", None, |c| &mut c.long_break_min, 5, 5, 60, &mins);
+        self.stepper(cfg, r[3], "Sessions before a long break", None, |c| &mut c.sessions_before_long, 1, 2, 8, &|v| v.to_string());
+        self.section("Pomodoro flow");
+        let r = self.card(&[ROW_SUB, ROW_SUB]);
+        self.toggle(cfg, r[0], "Start breaks automatically", Some("Begin the break as soon as focus ends"), |c| &mut c.auto_start_breaks);
+        self.toggle(cfg, r[1], "Start focus automatically", Some("Begin the next session when a break ends"), |c| &mut c.auto_start_focus);
     }
 
     fn prefs_water(&mut self, cfg: &mut Config) {
@@ -134,9 +150,30 @@ impl Ui<'_, '_> {
         self.pref_toggle(cfg, r[4], "Show hourly axis labels", None, |p| &mut p.water.show_hour_labels);
         self.pref_toggle(cfg, r[5], "Show chart scale label", None, |p| &mut p.water.show_scale_label);
         self.pref_toggle(cfg, r[6], "Show goal pace line", Some("Draw a subtle target pace line across the hourly chart"), |p| &mut p.water.show_goal_pace);
+
+        self.section("Water reminders");
+        let hour = |v: u32| format!("{v:02}:00");
+        let mut wr = vec![ROW_SUB];
+        if cfg.water_enabled {
+            wr.extend([ROW, ROW, ROW]);
+        }
+        let r = self.card(&wr);
+        self.toggle(cfg, r[0], "Water reminders", Some("A gentle nudge during your hours until the goal is met"), |c| &mut c.water_enabled);
+        if cfg.water_enabled {
+            self.stepper(cfg, r[1], "Remind every", None, |c| &mut c.water_interval_min, 15, 15, 240, &|v| format!("{v} min"));
+            self.stepper(cfg, r[2], "From", None, |c| &mut c.water_start_hour, 1, 0, 22, &hour);
+            self.stepper(cfg, r[3], "Until", None, |c| &mut c.water_end_hour, 1, 1, 24, &hour);
+        }
+        self.section("Water amounts");
+        let r = self.card(&[ROW_SUB, ROW_SUB]);
+        self.stepper(cfg, r[0], "Glass size", Some("Added each time you press Drink"), |c| &mut c.glass_ml, 50, 50, 2000, &|v| format!("{v} ml"));
+        self.stepper(cfg, r[1], "Daily goal", Some("Pick any goal that suits you"), |c| &mut c.goal_ml, 100, 500, 6000, &|v| format!("{:.1} L", v as f32 / 1000.0));
+        self.section("Today's water");
+        let r = self.card(&[ROW_SUB]);
+        self.button(r[0], "Reset today's log", Some("Removes every drink logged today"), "Reset", Act::ResetWater, true);
     }
 
-    fn prefs_shelf(&mut self, cfg: &mut Config) {
+    fn prefs_shelf(&mut self, cfg: &mut Config, shelf_count: usize) {
         self.section("Layout & actions");
         let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SEG]);
         self.pref_seg(cfg, r[0], "Shelf layout", None, &["Strip", "Compact Grid", "List View"], |p| &mut p.shelf.layout);
@@ -150,9 +187,17 @@ impl Ui<'_, '_> {
         self.pref_toggle(cfg, r[2], "Show shelf item count", None, |p| &mut p.shelf.show_header_count);
         self.pref_toggle(cfg, r[3], "Show shelf Clear button", None, |p| &mut p.shelf.show_clear_btn);
         self.pref_toggle(cfg, r[4], "Show empty drop-zone hint", None, |p| &mut p.shelf.show_empty_hint);
+
+        self.section("File shelf");
+        let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB]);
+        self.toggle(cfg, r[0], "Open the shelf when dragging", Some("The notch opens as files move over it"), |c| &mut c.shelf_open_on_drag);
+        self.toggle(cfg, r[1], "Remove after dragging out", Some("Otherwise items stay until you remove them"), |c| &mut c.shelf_remove_after_drag);
+        self.toggle(cfg, r[2], "Show file sizes", None, |c| &mut c.shelf_show_sizes);
+        let sub = format!("{shelf_count} item{} on the shelf. Files themselves are not touched", if shelf_count == 1 { "" } else { "s" });
+        self.button(r[3], "Clear the shelf", Some(&sub), "Clear all", Act::ClearShelf, true);
     }
 
-    fn prefs_clipboard(&mut self, cfg: &mut Config) {
+    fn prefs_clipboard(&mut self, cfg: &mut Config, clips_count: usize) {
         self.section("Layout & actions");
         let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SEG, ROW_SEG]);
         self.pref_seg(cfg, r[0], "Clipboard layout", None, &["Cards", "Compact List", "Text Strip"], |p| &mut p.clipboard.layout);
@@ -167,6 +212,25 @@ impl Ui<'_, '_> {
         self.pref_toggle(cfg, r[2], "Show active item dot", None, |p| &mut p.clipboard.show_active_dot);
         self.pref_toggle(cfg, r[3], "Show clipboard header", None, |p| &mut p.clipboard.show_header);
         self.pref_toggle(cfg, r[4], "Show clipboard Clear button", None, |p| &mut p.clipboard.show_clear_btn);
+
+        self.section("Clipboard history");
+        if cfg.clipboard_history {
+            let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SEG]);
+            self.toggle(cfg, r[0], "Keep clipboard history", Some("Texts and images you copy, on the Clipboard page"), |c| &mut c.clipboard_history);
+            let (lo, hi) = (crate::clips::MIN_LIMIT, crate::clips::MAX_LIMIT);
+            self.stepper(cfg, r[1], "Items to keep", Some("Older copies drop off as new ones arrive"), |c| &mut c.clipboard_limit, 5, lo, hi, &|v| format!("{v} items"));
+            self.seg_row(cfg, r[2], "Keep after a restart", Some("History comes back if SuiNotch was off for less than this"), &crate::clips::KEEP_LABELS, |c| &mut c.clipboard_keep);
+            self.section("When you copy");
+            let r = self.card(&[ROW_SUB]);
+            self.toggle(cfg, r[0], "Show a popup", Some("A short note in the notch with what you copied"), |c| &mut c.hud_clipboard);
+            self.section("Clipboard privacy");
+            let r = self.card(&[ROW_SUB]);
+            let sub = format!("{clips_count} item{} kept now. Password managers' copies are never kept", if clips_count == 1 { "" } else { "s" });
+            self.button(r[0], "Clear clipboard history", Some(&sub), "Clear", Act::ClearClips, true);
+        } else {
+            let r = self.card(&[ROW_SUB]);
+            self.toggle(cfg, r[0], "Keep clipboard history", Some("Texts and images you copy, on the Clipboard page"), |c| &mut c.clipboard_history);
+        }
     }
 
     fn prefs_todo(&mut self, cfg: &mut Config) {
@@ -184,9 +248,15 @@ impl Ui<'_, '_> {
         self.pref_toggle(cfg, r[4], "Show Hide/Show done button", None, |p| &mut p.todo.show_done_toggle);
         self.pref_toggle(cfg, r[5], "Strikethrough done tasks", None, |p| &mut p.todo.strikethrough_done);
         self.pref_toggle(cfg, r[6], "Show quick-add bar", None, |p| &mut p.todo.show_add_bar);
+
+        self.section("To-do");
+        let r = self.card(&[ROW_SEG, ROW_SUB, ROW_SUB]);
+        self.seg_row(cfg, r[0], "Snooze for", Some("When a \"Time's up!\" reminder is snoozed"), &config::SNOOZE_LABELS, |c| &mut c.todo_snooze);
+        self.toggle(cfg, r[1], "Show completed tasks", Some("Keep finished tasks visible, crossed out"), |c| &mut c.todo_show_done);
+        self.toggle(cfg, r[2], "Clear completed tasks daily", Some("Finished tasks disappear the next morning"), |c| &mut c.todo_clear_done_daily);
     }
 
-    fn prefs_calendar(&mut self, cfg: &mut Config) {
+    fn prefs_calendar(&mut self, cfg: &mut Config, cal_len: usize, cal_synced: Option<i64>, cal_err: &str) {
         self.section("Layout & rows");
         let r = self.card(&[ROW_SEG, ROW_SEG]);
         self.pref_seg(cfg, r[0], "Calendar layout", None, &["Month + Agenda", "Agenda Only", "Mirrored"], |p| &mut p.calendar.layout);
@@ -200,6 +270,14 @@ impl Ui<'_, '_> {
         self.pref_toggle(cfg, r[3], "Show event times", None, |p| &mut p.calendar.show_event_times);
         self.pref_toggle(cfg, r[4], "Dim weekend numbers", None, |p| &mut p.calendar.dim_weekends);
         self.pref_toggle(cfg, r[5], "Show agenda + Add button", None, |p| &mut p.calendar.show_add_btn);
+
+        self.section("Calendar");
+        let r = self.card(&[ROW_SEG, ROW_SUB]);
+        self.label(R::new(r[0].x, r[0].y, r[0].w, 38.0).offset(0.0, 4.0), "Week starts on", None);
+        let bar = R::new(r[0].x + 16.0, r[0].bottom() - 42.0, r[0].w - 32.0, 30.0);
+        self.week_seg(cfg, bar);
+        self.toggle(cfg, r[1], "Day dots", Some("Mark days that have tasks or events"), |c| &mut c.calendar_dots);
+        self.calendar_link(cfg, cal_len, cal_synced, cal_err);
     }
 
     fn prefs_stats(&mut self, cfg: &mut Config) {
