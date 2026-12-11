@@ -133,6 +133,7 @@ pub struct Capture {
     pub backdrop: Texture,
     /// False until the first frame has been copied; before that the picture is empty.
     pub filled: bool,
+    last_frame: Option<ID3D11Texture2D>,
     probe: Option<((u32, u32), ID3D11Texture2D)>,
     seen: Option<u64>,
     pixels: Vec<u8>,
@@ -161,14 +162,69 @@ impl Capture {
                 }
                 let dup = output.cast::<IDXGIOutput1>().ok()?.DuplicateOutput(&gpu.d3d).ok()?;
                 let turn = Turn::of(dup.GetDesc().Rotation);
-                return Some(Capture { dup, monitor, want, turn, backdrop, filled: false, probe: None, seen: None, pixels: Vec::new(), upright: Vec::new(), dirty_buf: Vec::new(), move_buf: Vec::new() });
+                return Some(Capture { dup, monitor, want, turn, backdrop, filled: false, last_frame: None, probe: None, seen: None, pixels: Vec::new(), upright: Vec::new(), dirty_buf: Vec::new(), move_buf: Vec::new() });
             }
         }
         None
     }
 
-    pub fn covers(&self, monitor: RECT, want: RECT) -> bool {
-        self.monitor == monitor && self.want == want
+    pub fn monitor(&self) -> RECT {
+        self.monitor
+    }
+
+    /// Updates the captured sub-rectangle without recreating DXGI desktop duplication.
+    pub fn retarget(&mut self, gpu: &Gpu, want: RECT) -> bool {
+        if self.want == want {
+            return false;
+        }
+        let nw = (want.right - want.left).max(1) as u32;
+        let nh = (want.bottom - want.top).max(1) as u32;
+        if nw != self.backdrop.w || nh != self.backdrop.h {
+            if let Ok(tex) = Texture::new(gpu, nw, nh) {
+                self.backdrop = tex;
+            } else {
+                return false;
+            }
+        }
+        self.want = want;
+        self.seen = None;
+        if let Some(frame) = self.last_frame.clone() {
+            if self.copy(gpu, &frame) {
+                self.filled = true;
+            }
+        }
+        true
+    }
+
+    fn cache_frame(&mut self, gpu: &Gpu, tex: &ID3D11Texture2D) {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut desc) };
+        let needs_new = self.last_frame.as_ref().is_none_or(|f| {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { f.GetDesc(&mut d) };
+            d.Width != desc.Width || d.Height != desc.Height || d.Format != desc.Format
+        });
+        if needs_new {
+            let cache_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut created = None;
+            if unsafe { gpu.d3d.CreateTexture2D(&cache_desc, None, Some(&mut created)) }.is_ok() {
+                self.last_frame = created;
+            }
+        }
+        if let Some(dst) = self.last_frame.as_ref() {
+            unsafe { gpu.ctx.CopyResource(dst, tex) };
+        }
     }
 
     /// Takes the next desktop frame, if there is one, and copies what changed behind the notch.
@@ -184,8 +240,15 @@ impl Capture {
         if wanted && self.filled && info.TotalMetadataBufferSize > 0 {
             wanted = self.frame_intersects(&info);
         }
-        let changed = wanted
-            && resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok()).is_some_and(|tex| self.copy(gpu, &tex));
+        let mut changed = false;
+        if let Some(tex) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) {
+            if !self.filled || info.LastPresentTime != 0 {
+                self.cache_frame(gpu, &tex);
+            }
+            if wanted {
+                changed = self.copy(gpu, &tex);
+            }
+        }
         unsafe {
             let _ = self.dup.ReleaseFrame();
         }

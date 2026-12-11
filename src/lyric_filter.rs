@@ -96,7 +96,7 @@ pub enum Gate {
 /// track's metadata is weighed (see `song_gate`); players not made for music that leave doubt are
 /// checked against a music catalog when other services may be used.
 pub fn gate(cfg: &Config, info: &MediaInfo) -> Gate {
-    if !cfg.lyrics_pill || policy(cfg, info) != Policy::Automatic {
+    if !cfg.music_shown() || !cfg.lyrics_pill || policy(cfg, info) != Policy::Automatic {
         return Gate::Skip(None);
     }
     let known = music_player(&info.app_id);
@@ -230,7 +230,7 @@ pub fn reconcile(app: &mut App) {
         app.lyric_request.skipped = Some(why);
     }
     let eligible = !matches!(gate, Gate::Skip(_));
-    if !app.cfg.lyrics_pill || (!app.lyric_request.manual && (!eligible || !info.playing)) {
+    if !app.cfg.music_shown() || !app.cfg.lyrics_pill || (!app.lyric_request.manual && (!eligible || !info.playing)) {
         if app.lyric_request.searching {
             cancel_pending(app);
         }
@@ -254,7 +254,8 @@ pub fn reconcile(app: &mut App) {
 }
 
 pub fn manual_allowed(app: &App) -> bool {
-    app.cfg.lyrics_pill
+    app.cfg.music_shown()
+        && app.cfg.lyrics_pill
         && app.media.as_ref().is_some_and(|m| {
             policy(&app.cfg, &m.info) != Policy::Never && !m.info.title.trim().is_empty()
         })
@@ -333,7 +334,7 @@ pub fn plan_ahead(app: &App) -> Option<crate::lyrics_prefetch::Plan> {
     let cfg = &app.cfg;
     let m = app.media.as_ref()?;
     let offline = app.network.as_ref().is_some_and(|(connected, _)| !connected);
-    if !cfg.lyrics_prefetch || !cfg.lyrics_cache || !cfg.lyrics_pill || offline || !m.info.playing || app.lyric_request.manual {
+    if !cfg.music_shown() || !cfg.lyrics_prefetch || !cfg.lyrics_cache || !cfg.lyrics_pill || offline || !m.info.playing || app.lyric_request.manual {
         return None;
     }
     if matches!(gate(cfg, &m.info), Gate::Skip(_)) {
@@ -525,5 +526,15 @@ mod tests {
         // The same length, a little rounding, or no length yet is no reason to.
         assert!(!asked_with_wrong_length(285_107, 285_000));
         assert!(!asked_with_wrong_length(285_107, 0));
+    }
+
+    #[test]
+    fn hiding_music_page_blocks_automatic_lookups() {
+        let mut cfg = Config::default();
+        let info = song("Spotify.exe");
+        assert_eq!(gate(&cfg, &info), Gate::Fetch);
+        cfg.hidden_pages.push("music".into());
+        assert!(!cfg.music_shown());
+        assert_eq!(gate(&cfg, &info), Gate::Skip(None));
     }
 }

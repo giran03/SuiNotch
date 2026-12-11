@@ -11,16 +11,90 @@ pub(super) fn point(lparam: LPARAM, scale: f32, gap: f32) -> (f32, f32) {
 
 pub(super) fn inside_body(app: &App, x: f32, y: f32) -> bool {
     let b = app.notch.body();
-    // The gap above a floating notch counts too, so flicking the mouse to the screen edge opens it.
-    let top = -app.notch.gap.value;
-    R::new(b.x - FLARE, top, b.w + 2.0 * FLARE, b.h + 2.0 - top).contains(x, y)
-        || (app.notch.pill_alpha.value > 0.5
-            && y > b.bottom()
-            && y < b.bottom() + app.cfg.lyric_look().room_below(app.notch.pill_h.value)
-            && (x - b.cx()).abs() < app.notch.pill_w.value / 2.0)
+    // The gap above a top-edge notch counts too, so flicking the mouse to the screen edge opens it.
+    let top = if app.cfg.free_move || app.notch.pos_y.value > 0.05 { 0.0 } else { -app.notch.gap.value };
+    let pill_hit = app.notch.pill_alpha.value > 0.5
+        && (x - b.cx()).abs() < app.notch.pill_w.value / 2.0
+        && if views::outside_above(app) {
+            y < b.y && y > b.y - app.cfg.lyric_look().room_below(app.notch.pill_h.value)
+        } else {
+            y > b.bottom() && y < b.bottom() + app.cfg.lyric_look().room_below(app.notch.pill_h.value)
+        };
+    R::new(b.x - FLARE, top, b.w + 2.0 * FLARE, b.h + 2.0 - top).contains(x, y) || pill_hit
+}
+
+fn snap_free_position(app: &App, bx: i32, by: i32, alt_held: bool) -> (f32, f32, Option<usize>) {
+    let n = &app.notch;
+    let scale = n.scale;
+    let avail = avail_work_rect(&n.monitor, app.cfg.gap_px(), scale);
+    let bw = (n.w.value * scale).round() as i32;
+    let bh = (n.h.value * scale).round() as i32;
+    let tx = (avail.right - avail.left - bw).max(1) as f32;
+    let ty = (avail.bottom - avail.top - bh).max(1) as f32;
+    if alt_held {
+        let m = n.monitor.rect;
+        let cx = bx.clamp(m.left, (m.right - bw).max(m.left));
+        let cy = by.clamp(m.top, (m.bottom - bh).max(m.top));
+        let nx = ((cx - avail.left) as f32 / tx).clamp(-0.2, 1.2);
+        let ny = ((cy - avail.top) as f32 / ty).clamp(-0.2, 1.2);
+        return (nx, ny, None);
+    }
+    let snap_px = 32.0 * scale;
+    let x_cands = [
+        ((bx - avail.left).abs() as f32, 0.0f32),
+        (((bx + bw / 2) - (avail.left + avail.right) / 2).abs() as f32, 0.5f32),
+        (((bx + bw) - avail.right).abs() as f32, 1.0f32),
+    ];
+    let y_cands = [
+        ((by - avail.top).abs() as f32, 0.0f32),
+        (((by + bh / 2) - (avail.top + avail.bottom) / 2).abs() as f32, 0.5f32),
+        (((by + bh) - avail.bottom).abs() as f32, 1.0f32),
+    ];
+    let nx = x_cands
+        .into_iter()
+        .filter(|(d, _)| *d <= snap_px)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| ((bx - avail.left) as f32 / tx).clamp(0.0, 1.0));
+    let ny = y_cands
+        .into_iter()
+        .filter(|(d, _)| *d <= snap_px)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| ((by - avail.top) as f32 / ty).clamp(0.0, 1.0));
+    let snap_anchor = crate::config::FREE_ANCHORS
+        .iter()
+        .position(|&(ax, ay, _)| (ax - nx).abs() < 0.001 && (ay - ny).abs() < 0.001);
+    (nx, ny, snap_anchor)
 }
 
 pub(super) fn on_mouse_move(app: &mut App, x: f32, y: f32) {
+    if app.notch.island_drag.is_some() {
+        let mut cur = POINT::default();
+        unsafe { let _ = GetCursorPos(&mut cur); }
+        let alt_held = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
+        let (dx, dy, active) = {
+            let drag = app.notch.island_drag.as_mut().unwrap();
+            let dx = cur.x - drag.start_cursor.0;
+            let dy = cur.y - drag.start_cursor.1;
+            if !drag.active && (dx.abs() + dy.abs()) > (5.0 * app.notch.scale).round() as i32 {
+                drag.active = true;
+                unsafe { let _ = KillTimer(Some(app.notch.hwnd), T_HOVER); }
+            }
+            (drag.start_body.0 + dx, drag.start_body.1 + dy, drag.active)
+        };
+        if active {
+            let (nx, ny, snap_anchor) = snap_free_position(app, dx, dy, alt_held);
+            app.notch.pos_x.snap(nx);
+            app.notch.pos_y.snap(ny);
+            if let Some(drag) = app.notch.island_drag.as_mut() {
+                drag.snap_anchor = snap_anchor;
+                drag.alt_held = alt_held;
+            }
+            request_frame(app);
+            return;
+        }
+    }
     let prev_mouse = app.notch.mouse;
     app.notch.mouse = (x, y);
     let inside = inside_body(app, x, y);
@@ -37,7 +111,7 @@ pub(super) fn on_mouse_move(app: &mut App, x: f32, y: f32) {
             };
             let _ = TrackMouseEvent(&mut tme);
             KillTimer(Some(app.notch.hwnd), T_LEAVE).ok();
-            if app.cfg.expand_on_hover && !app.notch.expanded && app.notch.alert.is_none() {
+            if app.cfg.expand_on_hover && !app.cfg.click_to_open && !app.notch.expanded && app.notch.alert.is_none() {
                 SetTimer(Some(app.notch.hwnd), T_HOVER, app.cfg.hover_delay_ms().max(1), None);
             }
         }
@@ -59,6 +133,10 @@ pub(super) fn on_mouse_move(app: &mut App, x: f32, y: f32) {
     }
     if app.notch.vol_drag {
         set_volume_from(app, x, y);
+        dirty = true;
+    }
+    if let Some(i) = app.notch.mixer_drag {
+        set_mixer_from(app, i, x);
         dirty = true;
     }
     if app.notch.seek_drag.is_some() {
@@ -107,7 +185,9 @@ pub(super) fn on_mouse_leave(app: &mut App) {
     app.notch.volume_open.set(0.0);
     unsafe {
         KillTimer(Some(app.notch.hwnd), T_HOVER).ok();
-        SetTimer(Some(app.notch.hwnd), T_LEAVE, app.cfg.hover_close_delay_ms().max(1), None);
+        if !app.cfg.keep_open_on_leave && !app.cfg.pin_open {
+            SetTimer(Some(app.notch.hwnd), T_LEAVE, app.cfg.hover_close_delay_ms().max(1), None);
+        }
     }
     request_frame(app);
 }
@@ -119,9 +199,21 @@ pub(super) fn set_volume_from(app: &mut App, x: f32, y: f32) {
 }
 
 pub(super) fn on_button_down(app: &mut App, x: f32, y: f32) {
-    app.notch.glass.press(&app.cfg.liquid, x, y + app.notch.gap.value);
+    app.notch.glass.press(&app.cfg.liquid, x, y + effective_top_pad(app));
     let hit = app.notch.hit_at(x, y);
     app.notch.pressed = hit.map(|h| (h, x, y));
+    if app.cfg.free_move && hit == Some(Hit::Body) && app.notch.alert.is_none() && app.notch.hud.is_none() {
+        let mut cur = POINT::default();
+        unsafe { let _ = GetCursorPos(&mut cur); }
+        app.notch.island_drag = Some(IslandDrag {
+            start_cursor: (cur.x, cur.y),
+            start_body: body_origin_px(app),
+            active: false,
+            snap_anchor: None,
+            alt_held: unsafe { GetKeyState(VK_MENU.0 as i32) < 0 },
+            side: side_anchor(app),
+        });
+    }
     unsafe {
         SetCapture(app.notch.hwnd);
     }
@@ -134,6 +226,10 @@ pub(super) fn on_button_down(app: &mut App, x: f32, y: f32) {
             if let Some(r) = views::seek_bar_rect(app) {
                 app.notch.seek_drag = Some(((x - r.x) / r.w).clamp(0.0, 1.0));
             }
+        }
+        Some(Hit::MixerVol(i)) => {
+            app.notch.mixer_drag = Some(i);
+            set_mixer_from(app, i, x);
         }
         _ => {}
     }
@@ -162,6 +258,22 @@ pub(super) fn on_button_up(app: &mut App, x: f32, y: f32) {
     }
     let pressed = app.notch.pressed.take();
     app.notch.vol_drag = false;
+    app.notch.mixer_drag = None;
+    if let Some(drag) = app.notch.island_drag.take() {
+        if drag.active {
+            if let Some(idx) = drag.snap_anchor.filter(|_| !drag.alt_held) {
+                app.cfg.set_free_anchor(idx);
+            } else {
+                app.cfg.free_anchor = crate::config::FREE_ANCHORS.len();
+                app.cfg.free_x = app.notch.pos_x.value.clamp(-0.2, 1.2);
+                app.cfg.free_y = app.notch.pos_y.value.clamp(-0.2, 1.2);
+            }
+            crate::config::save_json("config.json", &app.cfg);
+            crate::settings::refresh(app);
+            request_frame(app);
+            return;
+        }
+    }
     if let Some(frac) = app.notch.seek_drag.take() {
         if let Some(m) = &app.media {
             let ms = (frac * m.info.duration_ms as f32) as u64;
@@ -183,6 +295,11 @@ pub(super) fn on_button_up(app: &mut App, x: f32, y: f32) {
     }
     if !app.notch.expanded && hit.is_some_and(|h| h == Hit::Body) && app.notch.alert.is_none() {
         expand(app);
+        if app.cfg.keep_open_on_leave {
+            unsafe {
+                let _ = SetForegroundWindow(app.notch.hwnd);
+            }
+        }
     }
     if app.notch.expanded && app.notch.page == Page::Todo {
         unsafe {
@@ -193,10 +310,26 @@ pub(super) fn on_button_up(app: &mut App, x: f32, y: f32) {
 }
 
 pub(super) fn on_wheel(app: &mut App, delta: i16, horizontal: bool) {
-    if !app.notch.expanded {
+    if delta == 0 {
         return;
     }
     let steps = delta as f32 / 120.0;
+    if !app.notch.expanded {
+        // Gesture / edge triggers on the closed notch: wheel adjusts volume, Shift/H-wheel skips tracks.
+        if horizontal && app.cfg.music_shown() && app.media.is_some() {
+            let next = steps > 0.0;
+            crate::media::command(if next { crate::media::Command::Next } else { crate::media::Command::Previous });
+            notice(app, if next { "Next track" } else { "Previous track" });
+        } else if let Some(a) = app.audio.as_ref() {
+            let (v, _) = a.get();
+            let target = (v + steps * 0.04).clamp(0.0, 1.0);
+            a.set(target);
+            let (level, muted) = a.get();
+            show_hud(app, Hud::Volume { level, muted });
+        }
+        request_frame(app);
+        return;
+    }
     let over_list = matches!(app.notch.hover, Some(Hit::ShelfItem(_) | Hit::ClipItem(_) | Hit::TodoRow(_) | Hit::TodoTitle(_) | Hit::TodoDelete(_) | Hit::TodoCheck(_) | Hit::TodoDue(_)));
     if !horizontal && over_list && app.notch.page == Page::Todo && views::todo_overflow(app) > 0.0 {
         let max = views::todo_overflow(app);
@@ -221,11 +354,40 @@ pub(super) fn on_wheel(app: &mut App, delta: i16, horizontal: bool) {
     request_frame(app);
 }
 
+pub(super) fn set_mixer_from(app: &mut App, i: usize, x: f32) {
+    if let (Some(r), Some(session), Some(audio)) = (app.notch.mixer_bars.get(i), app.notch.mixer_sessions.get_mut(i), app.audio.as_ref()) {
+        let frac = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+        audio.set_target_volume(&session.id, frac);
+        session.level = frac;
+        if frac > 0.0 {
+            session.muted = false;
+        }
+    }
+}
+
+pub(super) fn on_middle_click(app: &mut App) {
+    if app.notch.expanded {
+        return;
+    }
+    if app.cfg.music_shown() && app.media.is_some() {
+        let was_playing = app.media.as_ref().is_some_and(|m| m.info.playing);
+        crate::media::command(crate::media::Command::PlayPause);
+        notice(app, if was_playing { "Paused" } else { "Playing" });
+    } else if app.focus_running() {
+        let d = app.durations();
+        if app.pomo.is_running() { app.pomo.toggle(app.now_ms(), &d); }
+        else if app.timer.is_running() { app.timer.toggle(app.now_ms()); }
+        else if app.stopwatch.is_running() { app.stopwatch.toggle(app.now_ms()); }
+        notice(app, "Focus toggled");
+    }
+    request_frame(app);
+}
+
 pub(super) fn on_key(app: &mut App, vk: VIRTUAL_KEY) {
     if !app.notch.expanded {
         return;
     }
-    if app.notch.page == Page::Todo && app.notch.field.is_some() {
+    if app.notch.field.is_some() && matches!(app.notch.page, Page::Todo | Page::Notes) {
         let selected = app.notch.time_select_all && app.notch.field.as_ref().is_some_and(|f| f.target == EditTarget::ReminderTime);
         if selected && matches!(vk, VK_LEFT | VK_RIGHT | VK_HOME | VK_END | VK_DELETE) {
             let field = app.notch.field.as_mut().unwrap();
@@ -287,7 +449,7 @@ pub(super) fn on_key(app: &mut App, vk: VIRTUAL_KEY) {
 }
 
 pub(super) fn on_char(app: &mut App, ch: u16) {
-    if !app.notch.expanded || app.notch.page != Page::Todo {
+    if !app.notch.expanded || !matches!(app.notch.page, Page::Todo | Page::Notes) {
         return;
     }
     let Some(f) = app.notch.field.as_mut() else { return };
@@ -389,6 +551,17 @@ pub fn commit_field(app: &mut App) {
         EditTarget::Rename(id) => {
             app.todos.rename(id, &f.text);
             app.save_todos();
+        }
+        EditTarget::NewNote => {
+            if app.notes.add(&f.text, store::now()).is_some() {
+                app.save_notes();
+                app.notch.field = Some(TextField { target: EditTarget::NewNote, text: String::new(), caret: 0 });
+            }
+        }
+        EditTarget::EditNote(id) => {
+            if app.notes.update(id, &f.text, store::now()) {
+                app.save_notes();
+            }
         }
         EditTarget::ReminderTime => {
             let day = views::reminder_day(app)

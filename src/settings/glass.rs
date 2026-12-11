@@ -269,14 +269,35 @@ impl Ui<'_, '_> {
         self.swatches(c, r[2], "Custom text colour", Paint::Text, None);
 
         self.section("Effects");
-        let r = self.card(&[ROW_SUB; 5]);
+        let r = self.card(&[ROW_SUB; 8]);
         self.effect(c, r[0], "Spotlight", "A soft accent glow that follows the pointer", None, |c| &mut c.liquid.spotlight);
         let no_motion = no_surface.or((!status.animations).then_some("Windows animation effects are off"));
         self.effect(c, r[1], "Liquid press", "The glass dips where you click", no_motion, |c| &mut c.liquid.liquid_press);
         let no_droplet = no_motion.or((!status.pill_is_capsule).then_some("Needs a lyric pill below the notch, not album tinted"));
         self.effect(c, r[2], "Droplet split and merge", "The lyric pill flows out of the notch and melts back", no_droplet, |c| &mut c.liquid.droplet);
         self.effect(c, r[3], "Prism hover", "More colour fringing while the pointer is on the notch", no_motion, |c| &mut c.liquid.prism_hover);
-        self.effect(c, r[4], "Accent bleed", "The tint picks up the album cover's colour", no_surface, |c| &mut c.liquid.accent_bleed);
+        self.effect(c, r[4], "Colors from the playing song", "The glass gradient takes its colours from the cover art while music plays", no_surface, |c| &mut c.liquid.gradient_from_music);
+        let no_song = no_surface.or((!c.liquid.gradient_from_music).then_some("Turn on Colors from the playing song first"));
+        self.effect(c, r[5], "Animate song gradient", "Gently drifts the gradient angle while music plays", no_motion.or(no_song), |c| &mut c.liquid.song_gradient_animate);
+        self.dimmed(no_song.is_some(), |ui| {
+            let pct = |v: f32| format!("{}%", (v * 100.0).round() as u32);
+            ui.label_fit(r[6], "Song tint intensity", Some(no_song.unwrap_or("Strength of the cover-art gradient on the glass")), 160.0);
+            let minus = R::new(r[6].right() - 144.0, r[6].cy() - 14.0, 28.0, 28.0);
+            let plus = R::new(r[6].right() - 44.0, r[6].cy() - 14.0, 28.0, 28.0);
+            let val_r = R::new(minus.right(), r[6].y, plus.x - minus.right(), r[6].h);
+            let mut tmp = (c.liquid.song_gradient_intensity * 10.0).round() as u32;
+            for (btn, d, g, ok) in [(minus, -1i8, '\u{E738}', tmp > 2), (plus, 1i8, icon::ADD, tmp < 20)] {
+                if ok {
+                    ui.s.hits.push((btn, Act::SongIntensity(d)));
+                }
+                let bg = if ok { C::WHITE.a(0.10) } else { C::WHITE.a(0.04) };
+                ui.cv.fill_rrect(btn, 8.0, bg);
+                ui.cv.glyph(g, btn.cx(), btn.cy(), 10.0, if ok { C::WHITE } else { DIM });
+                let _ = &mut tmp;
+            }
+            ui.cv.text(&pct(c.liquid.song_gradient_intensity), val_r, 12.5, 650, C::WHITE, Align::Center);
+        });
+        self.effect(c, r[7], "Accent bleed", "The tint picks up the album cover's colour", no_surface, |c| &mut c.liquid.accent_bleed);
     }
 
     fn banner(&mut self, text: &str, action: Option<(&str, Act)>) {

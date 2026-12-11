@@ -15,6 +15,7 @@ impl Ui<'_, '_> {
             _ if !self.s.query.is_empty() => self.search_results(),
             0 => self.general(&mut app.cfg),
             1 => self.display(&mut app.cfg),
+            CUSTOMIZE_PAGE => self.page_prefs(&mut app.cfg),
             2 | GLASS_PAGE => {
                 let status = super::glass::Status::of(app);
                 self.appearance_and_glass(&mut app.cfg, status);
@@ -29,6 +30,8 @@ impl Ui<'_, '_> {
             10 | SOUNDS_PAGE => self.hud_and_sounds(&mut app.cfg),
             CHANGELOG_PAGE => self.updates(&mut app.cfg, &app.update),
             DIAG_PAGE => self.diagnostics(),
+            #[cfg(debug_assertions)]
+            DEV_PAGE => self.dev(app),
             _ => self.about(),
         }
         self.s.content_h = self.y - start;
@@ -43,29 +46,82 @@ impl Ui<'_, '_> {
         let r = self.card(&[ROW]);
         self.toggle(c, r[0], "Start with Windows", None, |c| &mut c.start_with_windows);
         self.section("Pages in the notch");
-        let subs = [
-            "Now playing, controls and lyrics",
-            "Pomodoro, timer and stopwatch",
-            "Today's water and the hourly chart",
-            "Files and text you drop on the notch",
-            "Recent copies, while clipboard history is on",
-            "Your tasks and reminders",
-            "Your month, tasks and calendar events",
-            "This week's focus, water and tasks, with streaks",
-        ];
-        let r = self.card(&[ROW_SUB; 8]);
-        for (i, sub) in subs.iter().enumerate() {
-            self.page_toggle(c, r[i], i, sub);
+        let ordered = crate::notch::Notch::ordered_pages(c);
+        let sub_for = |p: crate::notch::Page| -> &'static str {
+            match p {
+                crate::notch::Page::Music => "Now playing, controls and lyrics",
+                crate::notch::Page::Timer => "Pomodoro, timer and stopwatch",
+                crate::notch::Page::Water => "Today's water and the hourly chart",
+                crate::notch::Page::Shelf => "Files and text you drop on the notch",
+                crate::notch::Page::Clipboard => "Recent copies, while clipboard history is on",
+                crate::notch::Page::Todo => "Your tasks and reminders",
+                crate::notch::Page::Calendar => "Your month, tasks and calendar events",
+                crate::notch::Page::Stats => "This week's focus, water and tasks, with streaks",
+                crate::notch::Page::System => "CPU, memory, battery and Bluetooth devices",
+                crate::notch::Page::Mixer => "Master and per-app audio levels",
+                crate::notch::Page::Notes => "Quick scratchpad saved on this PC",
+                crate::notch::Page::Clock => "Local time and pinned world timezones",
+                crate::notch::Page::Updates => "",
+            }
+        };
+        let mut heights = vec![ROW_SUB; ordered.len()];
+        heights.push(ROW_SUB);
+        let r = self.card(&heights);
+        let card_top = r[0].y;
+        self.s.page_card_geom = Some((card_top, ROW_SUB, ordered.len()));
+        let active_drag = self.s.page_drag.filter(|d| d.dragging);
+        let accent = Self::accent(c);
+
+        // Draw skeleton placeholder at the target slot while dragging.
+        if let Some(d) = active_drag {
+            let slot_y = card_top + d.to as f32 * ROW_SUB;
+            let skel = R::new(r[0].x + 6.0, slot_y + 4.0, r[0].w - 12.0, ROW_SUB - 8.0);
+            self.cv.fill_rrect(skel, 10.0 * self.round, accent.a(0.09));
+            self.cv.stroke_rrect(skel, 10.0 * self.round, accent.a(0.55), 1.5);
+            self.cv.fill_rrect(R::new(skel.x + 30.0, skel.y + 11.0, 96.0, 10.0), 5.0, C::WHITE.a(0.10));
+            self.cv.fill_rrect(R::new(skel.x + 30.0, skel.y + 27.0, 180.0, 8.0), 4.0, C::WHITE.a(0.06));
         }
+
+        for (i, &page) in ordered.iter().enumerate() {
+            if active_drag.is_some_and(|d| d.from == i) {
+                continue;
+            }
+            let target_off = match active_drag {
+                Some(d) if d.from < d.to && i > d.from && i <= d.to => -ROW_SUB,
+                Some(d) if d.from > d.to && i >= d.to && i < d.from => ROW_SUB,
+                _ => 0.0,
+            };
+            let spring = self.s.page_offsets.entry(page as usize).or_insert_with(|| Spring::new(0.0, 0.24, 0.84));
+            spring.set(target_off);
+            self.moving |= spring.step(self.dt);
+            let row_rect = r[i].offset(0.0, spring.value);
+            self.page_toggle(c, row_rect, i, page, ordered.len(), sub_for(page), false);
+        }
+
+        // Draw the dragged row floating on top of the card.
+        if let Some(d) = active_drag {
+            if let Some(&page) = ordered.get(d.from) {
+                let lift = self.s.page_lift.value.clamp(0.0, 1.0);
+                let drag_y = (d.cur_y - d.grab_offset).clamp(card_top - 6.0, card_top + (ordered.len() - 1) as f32 * ROW_SUB + 6.0);
+                let float_r = R::new(r[0].x + 2.0, drag_y, r[0].w - 4.0, ROW_SUB);
+                self.cv.fill_rrect(float_r.offset(0.0, 4.0 * lift), 11.0 * self.round, C::BLACK.a(0.32 * lift));
+                self.cv.fill_rrect(float_r, 11.0 * self.round, CARD.mix(C::WHITE, 0.07 * lift));
+                self.cv.stroke_rrect(float_r, 11.0 * self.round, accent.a(0.55 * lift), 1.2);
+                self.page_toggle(c, float_r, d.from, page, ordered.len(), sub_for(page), true);
+            }
+        }
+        self.toggle(c, r[ordered.len()], "Compact tab bar", Some("Hide idle Music and empty Shelf or Clipboard tabs from the page bar"), |c| &mut c.compact_tabs);
         self.cv.text("Hidden pages keep working: reminders, timers and clipboard history carry on.", R::new(self.x + 4.0, self.y - 12.0, self.w, 18.0), 11.5, 500, DIM, Align::Left);
         self.y += 14.0;
         self.section("Notch");
-        let r = self.card(&[ROW_SEG, ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB]);
+        let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB]);
         self.seg_row(c, r[0], "Size", Some("Applies right away. Auto is larger on wide monitors"), &config::SIZE_LABELS, |c| &mut c.size);
-        self.toggle(c, r[1], "Minimal notch", Some("A thin line when nothing is playing"), |c| &mut c.minimal);
-        self.toggle(c, r[2], "Tooltips", Some("A short hint when you rest on a button that needs explaining"), |c| &mut c.tooltips);
-        self.toggle(c, r[3], "Sui mascot", Some("A little droplet that lives in the notch"), |c| &mut c.mascot);
-        self.toggle(c, r[4], "Sui reactions", Some("Sui cheers for finished focus sessions, goals and tasks, and naps on long breaks"), |c| &mut c.sui_reactions);
+        self.seg_row(c, r[1], "Closed notch priority", Some("What shows in the closed notch when several things are active"), &config::CLOSED_PRIORITY_LABELS, |c| &mut c.closed_priority);
+        self.stepper(c, r[2], "Event countdown", Some("Minutes before a calendar event or reminder to show a closed-notch countdown"), |c| &mut c.event_countdown_min, 5, 0, 60, &|v| if v == 0 { "Off".into() } else { format!("{v} min") });
+        self.toggle(c, r[3], "Minimal notch", Some("A thin line when nothing is playing"), |c| &mut c.minimal);
+        self.toggle(c, r[4], "Tooltips", Some("A short hint when you rest on a button that needs explaining"), |c| &mut c.tooltips);
+        self.toggle(c, r[5], "Sui mascot", Some("A little droplet that lives in the notch"), |c| &mut c.mascot);
+        self.toggle(c, r[6], "Sui reactions", Some("Sui cheers for finished focus sessions, goals and tasks, and naps on long breaks"), |c| &mut c.sui_reactions);
         self.section("Full screen");
         let r = self.card(&[ROW_SUB]);
         self.toggle(c, r[0], "Hide in full screen", Some("Games, videos and slides that fill the screen"), |c| &mut c.hide_fullscreen);
@@ -92,10 +148,20 @@ impl Ui<'_, '_> {
             self.radio_with_meta(rows[i + 3], &name, &size, selected, Act::Display(Some(i)), accent);
         }
         self.section("Behaviour");
-        let r = self.card(&[ROW_SUB, ROW_SEG, ROW_SEG]);
-        self.toggle(c, r[0], "Open on hover", Some("Otherwise click the notch to open it"), |c| &mut c.expand_on_hover);
-        self.seg_row(c, r[1], "Hover delay", Some("How long to rest on the notch before it opens"), &config::HOVER_DELAY_LABELS, |c| &mut c.hover_delay);
-        self.seg_row(c, r[2], "Hover close delay", Some("How long the notch stays open after the pointer leaves"), &config::HOVER_CLOSE_DELAY_LABELS, |c| &mut c.hover_close_delay);
+        let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB, ROW_SEG, ROW_SEG]);
+        self.toggle(c, r[0], "Click to open", Some("Require clicking the notch to open it instead of hovering"), |c| &mut c.click_to_open);
+        self.dimmed(c.click_to_open, |ui| {
+            ui.toggle(c, r[1], "Open on hover", Some("Otherwise click the notch to open it"), |c| &mut c.expand_on_hover);
+        });
+        self.toggle(c, r[2], "Keep open when pointer leaves", Some("Stay open until you click outside or press Escape"), |c| &mut c.keep_open_on_leave);
+        self.toggle(c, r[3], "Pin notch open", Some("Keep the notch pinned open even when you click outside or switch apps"), |c| &mut c.pin_open);
+        let no_hover = c.click_to_open || !c.expand_on_hover;
+        self.dimmed(no_hover, |ui| {
+            ui.seg_row(c, r[4], "Hover delay", Some("How long to rest on the notch before it opens"), &config::HOVER_DELAY_LABELS, |c| &mut c.hover_delay);
+        });
+        self.dimmed(c.keep_open_on_leave || c.pin_open, |ui| {
+            ui.seg_row(c, r[5], "Hover close delay", Some("How long the notch stays open after the pointer leaves"), &config::HOVER_CLOSE_DELAY_LABELS, |c| &mut c.hover_close_delay);
+        });
     }
 
     fn radio(&mut self, r: R, label: &str, sub: Option<&str>, on: bool, act: Act, accent: C) {
@@ -142,21 +208,33 @@ impl Ui<'_, '_> {
         };
         self.toggle(c, r[1], "Use the Windows accent colour", Some(sub), |c| &mut c.accent_follow_system);
         self.section("Notch style & shape");
-        let r = self.card(&[ROW_SEG, ROW_SUB, ROW_SEG, ROW_SUB]);
+        let r = self.card(&[ROW_SEG, ROW_SUB, ROW_SUB, 114.0, ROW_SEG, ROW_SUB, ROW_SUB, ROW_SUB]);
         self.seg_row(c, r[0], "Notch style", Some("Docked blends into the screen edge, Floating hovers below it, Flat sits square against it"), &config::NOTCH_STYLE_LABELS, |c| &mut c.notch_style);
-        self.stepper(c, r[1], "Floating gap", Some("Space between the screen edge and a floating notch"), |c| &mut c.notch_gap, 2, config::MIN_NOTCH_GAP, config::MAX_NOTCH_GAP, &|v| format!("{v} px"));
-        self.seg_row(c, r[2], "Corner roundness", Some("How soft the bottom corners of the notch are"), &config::ROUNDNESS_LABELS, |c| &mut c.roundness);
-        self.toggle(c, r[3], "Shadow", Some("A soft shadow under the open notch"), |c| &mut c.shadow);
-        self.section("Motion & clock");
-        let r = self.card(&[ROW_SEG, ROW_SEG]);
+        self.stepper(c, r[1], "Floating gap", Some("Space between the screen edge and a floating or snapped notch"), |c| &mut c.notch_gap, 2, config::MIN_NOTCH_GAP, config::MAX_NOTCH_GAP, &|v| format!("{v} px"));
+        self.toggle(c, r[2], "Free move", Some("Sets style to Floating and enables click-dragging the island anywhere (hold Alt to bypass snap)"), |c| &mut c.free_move);
+        self.free_anchor_row(c, r[3], "Screen anchor", Self::accent(c));
+        self.seg_row(c, r[4], "Corner roundness", Some("How soft the bottom corners of the notch are"), &config::ROUNDNESS_LABELS, |c| &mut c.roundness);
+        self.toggle(c, r[5], "Shadow", Some("A soft shadow under the open notch"), |c| &mut c.shadow);
+        self.toggle(c, r[6], "Text drop shadow", Some("Lightweight shadow behind notch text for legibility over bright glass"), |c| &mut c.text_shadow.enabled);
+        self.dimmed(!c.text_shadow.enabled, |ui| {
+            ui.toggle(c, r[7], "Shadow on icons", Some("Also apply the drop shadow to notch icons"), |c| &mut c.text_shadow.icons);
+        });
+        self.section("Motion, typography & clock");
+        let r = self.card(&[ROW_SEG, ROW_SEG, ROW_SEG, ROW_SEG]);
         self.seg_row(c, r[0], "Animation style", Some("Spring feel for opening, closing and switching pages"), &config::ANIMATION_LABELS, |c| &mut c.animation);
-        self.seg_row(c, r[1], "Time format", Some("System follows your Windows region settings"), &config::CLOCK_LABELS, |c| &mut c.clock_format);
+        self.seg_row(c, r[1], "Font family", Some("Text font used across the notch and settings"), &config::FONT_LABELS, |c| &mut c.font_family);
+        self.seg_row(c, r[2], "UI density", Some("Scales text size across the interface"), &config::DENSITY_LABELS, |c| &mut c.ui_density);
+        self.seg_row(c, r[3], "Time format", Some("System follows your Windows region settings"), &config::CLOCK_LABELS, |c| &mut c.clock_format);
         self.glass_sections(c, status);
     }
 
     /// `extras` is (has a translation, has romaji) for the song on screen, or None when it has no lyrics.
     fn music(&mut self, c: &mut Config, recent: usize, extras: Option<(bool, bool)>, media: Option<&crate::events::MediaInfo>) {
         self.title("Music and lyrics");
+        if !c.music_shown() {
+            self.cv.wrapped("The Music page is hidden in General settings, so now playing, controls and lyrics are off in the notch.", R::new(self.x + 4.0, self.y - 6.0, self.w - 8.0, 34.0), 12.0, 500, DIM, Align::Left);
+            self.y += 38.0;
+        }
         self.section("Lyrics");
         let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB]);
         self.toggle(c, r[0], "Open lyrics automatically", Some("Show the lyrics panel whenever the Music page opens"), |c| &mut c.lyrics_auto);
@@ -181,10 +259,11 @@ impl Ui<'_, '_> {
         self.y += 66.0;
         let preview = self.lyric_look_settings(c, extras);
         self.section("Now playing");
-        let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB]);
+        let r = self.card(&[ROW_SUB, ROW_SEG, ROW_SUB, ROW_SUB]);
         self.toggle(c, r[0], "Equalizer animation", Some("Moving bars in the closed notch while music plays"), |c| &mut c.equalizer);
-        self.toggle(c, r[1], "Artwork glow", Some("Tint the notch with the colours of the album cover"), |c| &mut c.artwork_glow);
-        self.toggle(c, r[2], "Show player name", Some("Spotify, Apple Music, Chrome and others"), |c| &mut c.show_source);
+        self.seg_row(c, r[1], "Visualizer style", Some("Closed-notch music animation style"), &config::VISUALIZER_LABELS, |c| &mut c.visualizer_mode);
+        self.toggle(c, r[2], "Artwork glow", Some("Tint the notch with the colours of the album cover"), |c| &mut c.artwork_glow);
+        self.toggle(c, r[3], "Show player name", Some("Spotify, Apple Music, Chrome and others"), |c| &mut c.show_source);
         self.section("Privacy");
         let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB, ROW_SUB]);
         self.button(r[0], "Lyrics come from LRCLIB", Some("Only the song title, artist, album and length are sent"), "lrclib.net", Act::Website, false);
@@ -468,6 +547,39 @@ impl Ui<'_, '_> {
             ("Reset", "Every setting back to a fresh install's. Tasks, shelf and water log stay")
         };
         self.button(r[2], "Reset all settings", Some(sub), text, Act::ResetAll, true);
+    }
+
+    #[cfg(debug_assertions)]
+    fn dev(&mut self, app: &App) {
+        self.title("Dev Tools");
+        self.cv.text("Visible in debug builds only; excluded from release builds.", R::new(self.x + 4.0, self.y - 6.0, self.w - 8.0, 18.0), 12.0, 500, DIM, Align::Left);
+        self.y += 22.0;
+
+        self.section("Build & Runtime");
+        let r = self.card(&[ROW, ROW, ROW]);
+        self.label(r[0], "Build profile", None);
+        self.cv.text("Debug", R::new(r[0].right() - 180.0, r[0].y, 164.0, r[0].h), 13.0, 600, C::WHITE, Align::Right);
+        self.label(r[1], "Active notch pages", None);
+        let pages_n = crate::notch::Notch::pages(&app.cfg).len();
+        self.cv.text(&format!("{pages_n} shown"), R::new(r[1].right() - 180.0, r[1].y, 164.0, r[1].h), 13.0, 600, C::WHITE, Align::Right);
+        self.label(r[2], "Data directory", Some(&crate::config::data_dir().display().to_string()));
+        self.cv.text("Local", R::new(r[2].right() - 180.0, r[2].y, 164.0, r[2].h), 13.0, 600, DIM, Align::Right);
+
+        self.section("Notch Previews & Triggers");
+        let r = self.card(&[ROW_SUB; 7]);
+        self.button(r[0], "Preview Updates tab", Some("Step through update states; closes when you leave"), "Open preview", Act::DebugUpdates, false);
+        self.button(r[1], "Test volume HUD", Some("Shows a sample at 50% on the notch"), "Preview", Act::DebugHud, false);
+        self.button(r[2], "Test notification", Some("Shows a temporary notice pill below the notch"), "Show", Act::DebugNotice, false);
+        self.button(r[3], "Test Low Battery alert", Some("Simulates a 15% battery alert"), "Trigger", Act::DevAlertBattery, false);
+        self.button(r[4], "Test Water alert", Some("Simulates a hydration reminder alert"), "Trigger", Act::DevAlertWater, false);
+        self.button(r[5], "Test Pomodoro alert", Some("Simulates a finished focus session alert"), "Trigger", Act::DevAlertPomo, false);
+        self.button(r[6], "Cheer Sui mascot", Some("Triggers Sui's celebration animation"), "Cheer", Act::DevCheer, false);
+
+        self.section("Shortcuts");
+        let r = self.card(&[ROW_SUB, ROW_SUB, ROW_SUB]);
+        self.button(r[0], "Diagnostics", Some("Monitors, full-screen detection, players and log"), "Open", Act::Link(DIAG_PAGE), false);
+        self.button(r[1], "Open data folder", Some("Config, notes, tasks and cached lyrics"), "Open", Act::OpenData, false);
+        self.button(r[2], "Open log file", Some("Current session log"), "Open", Act::OpenLog, false);
     }
 
     /// Results for what is typed in the sidebar search; each opens the page its setting lives on.

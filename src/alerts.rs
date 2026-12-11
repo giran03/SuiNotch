@@ -60,29 +60,46 @@ pub fn draw(cv: &mut Canvas, app: &mut App, body: R) {
         }
         AlertKind::LowBattery(p) => (icon::POWER, C::hex(0xFF6B5A), "Battery low".into(), format!("{p}% left. Plug in your charger soon."), "OK".into(), String::new()),
     };
-    let ic = (body.x + 40.0, 50.0);
-    cv.fill_circle(ic.0, ic.1, 21.0, color.a(0.2));
+    let vertical = notch::side_anchor(app) != notch::SideEdge::None && body.w < 300.0;
+    let ic = if vertical { (body.cx(), body.y + 34.0) } else { (body.x + 40.0, 50.0) };
+    cv.fill_circle(ic.0, ic.1, if vertical { 19.0 } else { 21.0 }, color.a(0.2));
     if kind == AlertKind::Water {
-        crate::pages::water_icon(cv, ic.0, ic.1, 20.0, color);
+        crate::pages::water_icon(cv, ic.0, ic.1, if vertical { 18.0 } else { 20.0 }, color);
     } else if kind == AlertKind::Pomodoro(Phase::Focus) && app.cfg.mascot && app.cfg.sui_reactions {
         // Sui celebrates the finished session in place of the timer icon.
         let body_color = C::hex(0xEAF6FF).mix(accent, 0.25);
-        app.notch.mascot.draw(cv, ic.0, ic.1 - 1.0, 22.0, body_color);
+        app.notch.mascot.draw(cv, ic.0, ic.1 - 1.0, if vertical { 20.0 } else { 22.0 }, body_color);
     } else {
-        cv.glyph(glyph, ic.0, ic.1, 17.0, color);
+        cv.glyph(glyph, ic.0, ic.1, if vertical { 15.5 } else { 17.0 }, color);
     }
-    let tx = body.x + 74.0;
-    cv.display(&title, R::new(tx, 18.0, body.w - 120.0, 22.0), 15.5, 700, C::WHITE, Align::Left);
-    cv.text(&sub, R::new(tx, 40.0, body.w - 100.0, 18.0), 12.5, 500, DIM, Align::Left);
-    let by = body.bottom() - 40.0;
-    let pw = app.gfx.text_width(&primary, 12.5, 600) + 30.0;
-    let pr = R::new(body.right() - 22.0 - pw, by, pw, 28.0);
-    pill_button(cv, app, pr, &primary, Hit::AlertPrimary, true);
-    if !secondary.is_empty() {
-        let sw = app.gfx.text_width(&secondary, 12.5, 600) + 30.0;
-        pill_button(cv, app, R::new(pr.x - 8.0 - sw, by, sw, 28.0), &secondary, Hit::AlertSecondary, false);
+    if vertical {
+        cv.display(&title, R::new(body.x + 14.0, body.y + 60.0, body.w - 28.0, 22.0), 14.5, 700, C::WHITE, Align::Center);
+        cv.wrapped(&sub, R::new(body.x + 14.0, body.y + 84.0, body.w - 28.0, 36.0), 11.5, 500, DIM, Align::Center);
+        let by = body.bottom() - 40.0;
+        if secondary.is_empty() {
+            let pw = (body.w - 40.0).min(160.0);
+            pill_button(cv, app, R::centered(body.cx(), by + 14.0, pw, 28.0), &primary, Hit::AlertPrimary, true);
+        } else {
+            let gap = 8.0;
+            let bw = ((body.w - 32.0 - gap) * 0.5).floor();
+            pill_button(cv, app, R::new(body.x + 16.0, by, bw, 28.0), &secondary, Hit::AlertSecondary, false);
+            pill_button(cv, app, R::new(body.x + 16.0 + bw + gap, by, bw, 28.0), &primary, Hit::AlertPrimary, true);
+        }
+        icon_button(cv, app, body.right() - 20.0, body.y + 20.0, 9.0, icon::CLOSE, Hit::AlertClose, DIM);
+    } else {
+        let tx = body.x + 74.0;
+        cv.display(&title, R::new(tx, 18.0, body.w - 120.0, 22.0), 15.5, 700, C::WHITE, Align::Left);
+        cv.text(&sub, R::new(tx, 40.0, body.w - 100.0, 18.0), 12.5, 500, DIM, Align::Left);
+        let by = body.bottom() - 40.0;
+        let pw = app.gfx.text_width(&primary, 12.5, 600) + 30.0;
+        let pr = R::new(body.right() - 22.0 - pw, by, pw, 28.0);
+        pill_button(cv, app, pr, &primary, Hit::AlertPrimary, true);
+        if !secondary.is_empty() {
+            let sw = app.gfx.text_width(&secondary, 12.5, 600) + 30.0;
+            pill_button(cv, app, R::new(pr.x - 8.0 - sw, by, sw, 28.0), &secondary, Hit::AlertSecondary, false);
+        }
+        icon_button(cv, app, body.right() - 24.0, 22.0, 9.0, icon::CLOSE, Hit::AlertClose, DIM);
     }
-    icon_button(cv, app, body.right() - 24.0, 22.0, 9.0, icon::CLOSE, Hit::AlertClose, DIM);
     cv.pop();
 }
 

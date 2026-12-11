@@ -119,6 +119,7 @@ pub(super) fn task_snapshot(app: &mut App, path: &std::path::Path, scale: f32) -
     let gfx = app.gfx.clone();
     let target: ID2D1RenderTarget = rt.cast()?;
     let mut cv = Canvas::new(&gfx, target)?;
+    cv.set_text_shadow(gfx::TextShadow::from_config(&app.cfg.text_shadow));
     cv.clear(C::BLACK);
     app.notch.hits.clear();
     cv.text(app.notch.page.label(), R::new(24.0, 8.0, 200.0, 22.0), 12.0, 600, views::DIM, gfx::Align::Left);
@@ -219,11 +220,16 @@ pub(super) fn frame(app: &mut App) {
 
     expire_transients(app);
     let (tw, th, tr) = target_shape(app);
+    let (fx, fy) = app.cfg.free_pos();
     let n = &mut app.notch;
     n.w.set(tw);
     n.h.set(th);
     n.radius.set(tr);
     n.gap.set(app.cfg.gap_px());
+    if n.island_drag.is_none() {
+        n.pos_x.set(fx);
+        n.pos_y.set(fy);
+    }
     n.glass.set_hover(&app.cfg.liquid, n.hovering);
     n.open.set(if (n.expanded || n.drag_over) && n.alert.is_none() && n.hud.is_none() { 1.0 } else { 0.0 });
     let shown = app.notch.shown_page();
@@ -284,10 +290,12 @@ pub(super) fn frame(app: &mut App) {
 }
 
 pub(super) fn eq_running(app: &App) -> bool {
-    app.cfg.equalizer
+    app.cfg.music_shown()
+        && app.cfg.equalizer
         && !app.notch.expanded
         && app.notch.alert.is_none()
         && app.notch.hud.is_none()
+        && matches!(super::closed_mode(app), super::ClosedMode::Music)
         && app.media.as_ref().is_some_and(|m| m.info.playing)
 }
 
@@ -296,8 +304,7 @@ pub fn mascot_visible(app: &App) -> bool {
         && !app.notch.expanded
         && app.notch.alert.is_none()
         && app.notch.hud.is_none()
-        && app.media.is_none()
-        && !app.focus_running()
+        && matches!(super::closed_mode(app), super::ClosedMode::Clock)
         && !app.cfg.minimal
         && app.notch.idle_mode
 }
@@ -319,22 +326,40 @@ pub(super) fn next_frame_ms(app: &App, eq: bool, mascot: bool) -> u64 {
     if n.expanded && n.shown_page() == Page::Updates && n.update_preview.map(|p| p.busy()).unwrap_or_else(|| matches!(app.update, crate::update::Status::Downloading(_) | crate::update::Status::Installing(_))) {
         next = next.min(33);
     }
+    if n.glass.song_fading {
+        next = next.min(16);
+    }
     if eq {
         next = next.min(42);
     }
     if mascot {
         next = next.min(if n.mascot.mood == crate::mascot::Mood::Awake { n.mascot.next_wake_ms() } else { 50 });
     }
-    if n.expanded && n.page == Page::Todo && n.field.is_some() {
+    if n.expanded && matches!(n.page, Page::Todo | Page::Notes) && n.field.is_some() {
         next = next.min(500);
+    }
+    if n.expanded && n.shown_page() == Page::System {
+        next = next.min(1000);
+    }
+    if n.expanded && n.shown_page() == Page::Clock {
+        if app.cfg.pages.clock.show_seconds {
+            next = next.min(1000);
+        } else {
+            use chrono::Timelike;
+            let rem_s = 60u64.saturating_sub(chrono::Local::now().second() as u64).max(1);
+            next = next.min(rem_s * 1000);
+        }
     }
     if let Some(due) = n.tip_ready_at {
         next = next.min(due.saturating_duration_since(Instant::now()).as_millis() as u64 + 1);
     }
-    if let Some(m) = &app.media {
-        if m.info.playing {
+    if app.cfg.music_shown() {
+        if let Some(m) = &app.media {
+            if m.info.playing {
             if n.expanded && n.page == Page::Music {
-                next = next.min(if n.lyrics_view { 120 } else { 500 });
+                let spin = app.cfg.pages.music.art_spin;
+                let viz = app.cfg.pages.music.show_visualizer;
+                next = next.min(if spin || viz { 33 } else if n.lyrics_view { 120 } else { 500 });
             }
             // The karaoke fill creeps along the line, and a long line scrolls, so they need a steady
             // stream of frames while shown.
@@ -357,8 +382,9 @@ pub(super) fn next_frame_ms(app: &App, eq: bool, mascot: bool) -> u64 {
                     let pos = app.lyric_pos().unwrap_or(0);
                     next = next.min(line.at_ms.saturating_sub(pos).max(16));
                 }
-            } else if let Some(first) = app.lyrics.first() {
-                next = next.min(first.at_ms.saturating_sub(app.lyric_pos().unwrap_or(0)).max(16));
+                } else if let Some(first) = app.lyrics.first() {
+                    next = next.min(first.at_ms.saturating_sub(app.lyric_pos().unwrap_or(0)).max(16));
+                }
             }
         }
     }
@@ -471,7 +497,7 @@ pub(super) fn update_pill(app: &mut App) {
         .and_then(|i| app.lyrics.get(i))
         .map(|l| l.text.clone())
         .filter(|t| !t.is_empty())
-        .filter(|_| app.cfg.lyrics_pill && shown);
+        .filter(|_| app.cfg.music_shown() && app.cfg.lyrics_pill && shown);
     // The pill makes room for a second line only when the song has one to show, decided for the whole
     // song so it does not jump between lines.
     let tall = app.has_second_line();
@@ -503,23 +529,40 @@ pub(super) fn update_pill(app: &mut App) {
 /// The largest the notch's window gets at this scale, in pixels.
 pub fn max_window_px(scale: f32) -> (i32, i32) {
     let w = (MAX_NOTCH_W + 2.0 * (FLARE + SHADOW)) * scale;
-    let h = (MAX_NOTCH_H + crate::config::MAX_NOTCH_GAP as f32 + SHADOW + crate::lyric_style::ROOM_MAX) * scale;
+    let h = (MAX_NOTCH_H + SHADOW.max(crate::config::MAX_NOTCH_GAP as f32) + SHADOW + crate::lyric_style::ROOM_MAX) * scale;
     (w.ceil() as i32, h.ceil() as i32)
+}
+
+fn outside_room(app: &App) -> f32 {
+    let lyric_room = app.cfg.lyric_look().room_below(app.notch.pill_h.value);
+    let notice_size = views::notice_size(app);
+    let pill = app.cfg.music_shown() && app.notch.pill_alpha.value > 0.01;
+    notice_size.map_or(if pill { lyric_room } else { 0.0 }, |(_, h)| h + crate::lyric_style::ROOM_PAD)
+}
+
+pub fn effective_top_pad(app: &App) -> f32 {
+    let base = app.notch.top_pad(&app.cfg);
+    if views::outside_above(app) { base + outside_room(app) } else { base }
 }
 
 /// Draws and presents one frame; returns (draw ms, present ms).
 pub(super) fn render(app: &mut App) -> Result<(f32, f32)> {
     let t0 = Instant::now();
-    let lyric_room = app.cfg.lyric_look().room_below(app.notch.pill_h.value);
     let notice_size = views::notice_size(app);
+    let room = outside_room(app);
+    let top_pad = effective_top_pad(app);
+    let bottom_room = if views::outside_above(app) { 0.0 } else { room };
     let n = &mut app.notch;
-    let pill = n.pill_alpha.value > 0.01;
-    let outside_w = notice_size.map_or(n.pill_w.value, |(w, _)| w);
-    let max_w = n.w.value.max(outside_w) + 2.0 * (FLARE + SHADOW);
+    let pill = app.cfg.music_shown() && n.pill_alpha.value > 0.01;
+    let outside_w = notice_size.map_or(if pill { n.pill_w.value } else { 0.0 }, |(w, _)| w);
+    let span_w = if outside_w > n.w.value {
+        (outside_w * 2.0 - n.w.value).min(MAX_NOTCH_W)
+    } else {
+        n.w.value
+    };
+    let max_w = span_w + 2.0 * (FLARE + SHADOW);
     let win_w = max_w.ceil();
-    let gap = n.gap.value.max(0.0);
-    let room = notice_size.map_or(if pill { lyric_room } else { 0.0 }, |(_, h)| h + crate::lyric_style::ROOM_PAD);
-    let win_h = (gap + n.h.value + SHADOW + room).ceil().max(8.0);
+    let win_h = (top_pad + n.h.value + SHADOW + bottom_room).ceil().max(8.0);
     n.win = (win_w, win_h);
     let scale = n.scale;
     let (pw, ph) = ((win_w * scale).ceil() as i32, (win_h * scale).ceil() as i32);
@@ -539,10 +582,11 @@ pub(super) fn render(app: &mut App) -> Result<(f32, f32)> {
     let gfx = app.gfx.clone();
     let target: ID2D1RenderTarget = rt.cast()?;
     let mut cv = Canvas::new(&gfx, target)?;
+    cv.set_text_shadow(gfx::TextShadow::from_config(&app.cfg.text_shadow));
     cv.clear(C::CLEAR);
     app.notch.hits.clear();
     // Everything is drawn from the notch's own top-left; the gap above a floating notch shifts it down.
-    cv.translate(0.0, gap);
+    cv.translate(0.0, top_pad);
     views::draw_notch(&mut cv, app);
     let end = unsafe { rt.EndDraw(None, None) };
     if let Err(e) = end {
@@ -558,16 +602,59 @@ pub(super) fn render(app: &mut App) -> Result<(f32, f32)> {
     Ok((ms(t1 - t0), ms(t1.elapsed())))
 }
 
-pub(super) fn present(app: &App, pw: i32, ph: i32) {
+pub fn avail_work_rect(m: &Monitor, gap_px: f32, scale: f32) -> RECT {
+    let margin = (gap_px * scale).round() as i32;
+    RECT {
+        left: m.work_rect.left + margin,
+        top: m.work_rect.top + margin,
+        right: (m.work_rect.right - margin).max(m.work_rect.left + margin + 1),
+        bottom: (m.work_rect.bottom - margin).max(m.work_rect.top + margin + 1),
+    }
+}
+
+pub fn body_origin_px(app: &App) -> (i32, i32) {
     let n = &app.notch;
-    let m = &n.monitor.rect;
-    let x = (m.left + m.right) / 2 - pw / 2;
+    let scale = n.scale;
+    let margin = if app.cfg.style() == NotchStyle::Floating { app.cfg.gap_px() } else { 0.0 };
+    let mut avail = avail_work_rect(&n.monitor, margin, scale);
+    if app.cfg.style() == NotchStyle::Docked && n.pos_y.value <= 0.05 && side_edge(app) == SideEdge::None {
+        let flare = (FLARE * scale).round() as i32;
+        avail.left += flare;
+        avail.right = (avail.right - flare).max(avail.left + 1);
+    }
+    let bw = (n.w.value * scale).round() as i32;
+    let bh = (n.h.value * scale).round() as i32;
+    let tx = (avail.right - avail.left - bw).max(0) as f32;
+    let ty = (avail.bottom - avail.top - bh).max(0) as f32;
+    let bx = avail.left + (n.pos_x.value * tx).round() as i32;
+    let by = avail.top + (n.pos_y.value * ty).round() as i32;
+    let m = n.monitor.rect;
+    (bx.clamp(m.left, (m.right - bw).max(m.left)), by.clamp(m.top, (m.bottom - bh).max(m.top)))
+}
+
+pub fn window_origin_px(app: &App, pw: i32) -> (i32, i32) {
+    let n = &app.notch;
+    let at_rest_top_center = !app.cfg.is_positioned() && (n.pos_x.value - 0.5).abs() < 0.001 && n.pos_y.value.abs() < 0.001;
+    if at_rest_top_center {
+        let m = &n.monitor.rect;
+        return ((m.left + m.right) / 2 - pw / 2, n.monitor.top);
+    }
+    let (bx, by) = body_origin_px(app);
+    let scale = n.scale;
+    let pad_x = (n.body().x * scale).round() as i32;
+    let pad_y = (effective_top_pad(app) * scale).round() as i32;
+    (bx - pad_x, by - pad_y)
+}
+
+pub(super) fn present(app: &App, pw: i32, ph: i32) {
+    let (x, y) = window_origin_px(app, pw);
+    let n = &app.notch;
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     unsafe {
         let _ = UpdateLayeredWindow(
             n.hwnd,
             None,
-            Some(&POINT { x, y: n.monitor.top }),
+            Some(&POINT { x, y }),
             Some(&SIZE { cx: pw, cy: ph }),
             Some(n.surface.dc),
             Some(&POINT { x: 0, y: 0 }),

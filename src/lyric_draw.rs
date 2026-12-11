@@ -186,13 +186,15 @@ fn chars_width(cv: &Canvas, text: &str, n: f32, size: f32, weight: i32) -> f32 {
     before + (n - whole as f32) * (upto(whole + 1) - before)
 }
 
-/// A left-aligned line of text with `sung` characters of it filled in `color` over a dim copy: the
+/// A line of text with `sung` characters of it filled in `color` over a dim copy: the
 /// word highlight on the lyrics panel's current line.
-pub fn draw_filled(cv: &mut Canvas, rect: R, text: &str, size: f32, weight: i32, color: C, sung: f32) {
-    let reach = chars_width(cv, text, sung, size, weight).min(rect.w);
-    cv.text(text, rect, size, weight, C::WHITE.a(0.4), Align::Left);
-    cv.push_clip_rect(R::new(rect.x - 2.0, rect.y - 4.0, reach + 2.0, rect.h + 8.0));
-    cv.text(text, rect, size, weight, color, Align::Left);
+pub fn draw_filled(cv: &mut Canvas, rect: R, text: &str, size: f32, weight: i32, color: C, sung: f32, align: Align) {
+    let tw = cv.gfx.text_width(text, size, weight).min(rect.w);
+    let x0 = if align == Align::Center { rect.cx() - tw / 2.0 } else { rect.x };
+    let reach = chars_width(cv, text, sung, size, weight).min(tw);
+    cv.text(text, rect, size, weight, C::WHITE.a(0.4), align);
+    cv.push_clip_rect(R::new(x0 - 2.0, rect.y - 4.0, reach + 2.0, rect.h + 8.0));
+    cv.text(text, rect, size, weight, color, align);
     cv.pop();
 }
 

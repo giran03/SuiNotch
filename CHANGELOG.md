@@ -2,6 +2,27 @@
 
 All notable changes to SuiNotch. Newest first.
 
+## [1.1.0] - 2026-12-11
+
+### Added
+- **System monitor & Bluetooth battery**: A new System tab shows live CPU and memory usage with sparklines, C: drive free space, uptime, system battery status, and connected Bluetooth devices with battery levels when reported.
+- **Quick audio mixer**: A new Mixer tab lets you adjust master and per-app volume sliders or mute individual apps directly from the notch.
+- **Quick notes scratchpad**: A new Notes tab saves quick notes on your PC with one-click Paste from clipboard, click-to-copy, and delete.
+- **World clock & timezones**: A new Clock tab displays the local clock with seconds and date alongside pinned world timezones and an inline city picker.
+- **Synced cover-art gradient on Live Glass**: The glass smoothly cross-fades to a two-tone gradient sampled from the playing song's album art, with controls for **Colors from the playing song**, **Animate song gradient** (gentle angle drift), and **Song tint intensity** under Appearance & Glass.
+- **Closed-notch priority & event countdown**: Choose what wins the closed notch (**Auto**, **Focus first**, **Event first**, or **Clock only**) and show a closed-notch countdown before upcoming calendar events or due reminders.
+- **Music visualizer styles**: Choose between **Bars**, **Mirror**, and **Pulse** animations in the closed notch under Music & lyrics.
+- **Closed-notch gestures**: Scroll on the closed notch to adjust master volume, horizontal-scroll or Shift+scroll to skip tracks, and middle-click to play/pause or toggle an active focus timer.
+- **Click-to-open & stay-open modes**: Added **Click to open** (off by default) and **Keep open when pointer leaves** under Display settings.
+- **Custom tab order, compact bar, fonts & density**: Reorder notch tabs by dragging their grip handle (with a drop-target skeleton and smooth spring animations) or using the arrow buttons, enable **Compact tab bar** to hide idle/empty tabs, and pick a **Font family** and **UI density** under Appearance & Glass.
+
+### Changed
+- Notch buttons, progress bars, and active controls dynamically follow the playing song's cover colour when synced glass colours are enabled.
+
+### Fixed
+- Turning off the **Music** tab in General settings now hides lyrics (both inside and below the notch), now-playing closed-notch displays, artwork glow, and background lyric searches.
+- Fixed button, icon, and text contrast on light glass and bright album covers—including the Play/Pause button and dark floating popups (volume flyout and lyric tools)—so icons never appear dark-on-dark or light-on-light.
+
 ## [1.0.9] - 2026-11-28
 
 ### Added

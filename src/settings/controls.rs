@@ -20,7 +20,7 @@ pub(super) struct Ui<'a, 'b> {
 pub(super) const ROW: f32 = 48.0;
 pub(super) const ROW_SUB: f32 = 56.0;
 /// A row with a label above a button group, with room between them.
-pub(super) const ROW_SEG: f32 = 96.0;
+pub(super) const ROW_SEG: f32 = 100.0;
 /// Width a switch takes at the right of a row: its margin, the switch itself and a gap before it.
 const SWITCH_RESERVED: f32 = 16.0 + 44.0 + 16.0;
 /// A description up to this many line-widths long wraps; longer ones are trimmed.
@@ -112,12 +112,47 @@ impl Ui<'_, '_> {
     }
 
     /// A switch for one notch page; the last page still showing can't be switched off.
-    pub(super) fn page_toggle(&mut self, cfg: &Config, r: R, index: usize, sub: &str) {
-        let page = crate::notch::Page::ALL[index];
-        self.label_fit(r, page.label(), Some(sub), SWITCH_RESERVED);
+    pub(super) fn page_toggle(&mut self, cfg: &Config, r: R, index: usize, page: crate::notch::Page, total: usize, sub: &str, floating: bool) {
+        let grip = R::new(r.x + 8.0, r.y + 4.0, 22.0, r.h - 8.0);
+        let drag_zone = R::new(r.x, r.y, r.w - SWITCH_RESERVED - 84.0, r.h);
+        let grip_act = Act::PageGrip(index);
+        if !floating {
+            self.s.hits.push((drag_zone, grip_act));
+        }
+        let grip_hot = floating || hovered(self.s, grip_act);
+        let dot_col = if grip_hot { C::WHITE.a(0.75) } else { C::WHITE.a(0.28) };
+        for row in 0..3 {
+            for col in 0..2 {
+                let dx = grip.cx() - 2.6 + col as f32 * 5.2;
+                let dy = grip.cy() - 4.8 + row as f32 * 4.8;
+                self.cv.fill_circle(dx, dy, 1.35, dot_col);
+            }
+        }
+        let shifted = R::new(r.x + 18.0, r.y, r.w - 18.0, r.h);
+        self.label_fit(shifted, page.label(), Some(sub), SWITCH_RESERVED + 82.0);
+        let cust = R::new(r.right() - SWITCH_RESERVED - 78.0, r.cy() - 12.0, 22.0, 24.0);
+        let cust_act = Act::OpenCustomize(page);
+        if !floating {
+            self.s.hits.push((cust, cust_act));
+        }
+        let cust_bg = if hovered(self.s, cust_act) { C::WHITE.a(0.16) } else { C::WHITE.a(0.06) };
+        self.cv.fill_rrect(cust, 6.0, cust_bg);
+        self.cv.glyph('\u{E713}', cust.cx(), cust.cy(), 10.5, C::WHITE.a(0.85));
+        let up = R::new(r.right() - SWITCH_RESERVED - 52.0, r.cy() - 12.0, 22.0, 24.0);
+        let dn = R::new(r.right() - SWITCH_RESERVED - 28.0, r.cy() - 12.0, 22.0, 24.0);
+        for (btn, delta, glyph, enabled) in [(up, -1i8, icon::UP, index > 0), (dn, 1i8, '\u{E70D}', index + 1 < total)] {
+            let act = Act::PageMove(index, delta);
+            if enabled && !floating {
+                self.s.hits.push((btn, act));
+            }
+            let bg = if enabled && hovered(self.s, act) { C::WHITE.a(0.14) } else { C::WHITE.a(0.06) };
+            self.cv.fill_rrect(btn, 6.0, bg);
+            self.cv.glyph(glyph, btn.cx(), btn.cy(), 10.0, if enabled { C::WHITE.a(0.85) } else { C::WHITE.a(0.25) });
+        }
         let on = cfg.page_shown(page.key());
         let last = on && crate::notch::Notch::pages(cfg) == [page];
-        self.switch(cfg, r, PAGE_KNOBS + index, on, Act::PageToggle(index), !last);
+        let sw_area = R::new(r.right() - SWITCH_RESERVED, r.y, SWITCH_RESERVED, r.h);
+        self.switch(cfg, sw_area, PAGE_KNOBS + page as usize, on, Act::PageToggle(index), !last && !floating);
     }
 
     /// The on/off switch at the right of a row, animated by a knob spring keyed by `id`.
@@ -169,10 +204,10 @@ impl Ui<'_, '_> {
     }
 
     pub(super) fn seg_row(&mut self, cfg: &mut Config, r: R, label: &str, sub: Option<&str>, labels: &[&str], f: IndexField) {
-        let lr = R::new(r.x, r.y, r.w, if sub.is_some() { 50.0 } else { 38.0 });
+        let lr = R::new(r.x, r.y, r.w, if sub.is_some() { 52.0 } else { 40.0 });
         // The buttons sit below the label, so the description has the whole row to itself.
         self.label_fit(lr.offset(0.0, if sub.is_some() { 0.0 } else { 4.0 }), label, sub, 16.0);
-        self.segmented(cfg, R::new(r.x + 16.0, r.bottom() - 42.0, r.w - 32.0, 30.0), labels, f);
+        self.segmented(cfg, R::new(r.x + 16.0, r.bottom() - 40.0, r.w - 32.0, 30.0), labels, f);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -201,5 +236,62 @@ impl Ui<'_, '_> {
         let base = if danger { C::hex(0xFF453A).a(0.2) } else { C::WHITE.a(0.1) };
         self.cv.fill_rrect(b, 14.0, if hovered(self.s, act) { base.mix(C::WHITE, 0.08) } else { base });
         self.cv.text(text, b, 12.5, 600, if danger { C::hex(0xFF8A80) } else { C::WHITE }, Align::Center);
+    }
+
+    pub(super) fn pref_toggle(&mut self, cfg: &mut Config, r: R, label: &str, sub: Option<&str>, f: PrefBoolField) {
+        self.label_fit(r, label, sub, SWITCH_RESERVED);
+        let on = *f(&mut cfg.pages);
+        self.switch(cfg, r, f as usize, on, Act::PagePrefToggle(f), true);
+    }
+
+    pub(super) fn pref_seg(&mut self, cfg: &mut Config, r: R, label: &str, sub: Option<&str>, labels: &[&str], f: PrefIndexField) {
+        let lr = R::new(r.x, r.y, r.w, if sub.is_some() { 52.0 } else { 40.0 });
+        self.label_fit(lr.offset(0.0, if sub.is_some() { 0.0 } else { 4.0 }), label, sub, 16.0);
+        let sel = *f(&mut cfg.pages);
+        self.segments(R::new(r.x + 16.0, r.bottom() - 40.0, r.w - 32.0, 30.0), labels, Some(sel), f as usize, |i| Act::PagePrefSeg(f, i));
+    }
+
+    pub(super) fn pref_choices(&mut self, cfg: &mut Config, r: R, label: &str, sub: Option<&str>, items: &[(&str, usize)], f: PrefIndexField) {
+        let lr = R::new(r.x, r.y, r.w, if sub.is_some() { 52.0 } else { 40.0 });
+        self.label_fit(lr.offset(0.0, if sub.is_some() { 0.0 } else { 4.0 }), label, sub, 16.0);
+        let cur = *f(&mut cfg.pages);
+        let sel = items.iter().position(|(_, v)| *v == cur);
+        let labels: Vec<&str> = items.iter().map(|(l, _)| *l).collect();
+        self.segments(R::new(r.x + 16.0, r.bottom() - 40.0, r.w - 32.0, 30.0), &labels, sel, f as usize, |i| Act::PagePrefChoice(f, items[i].1));
+    }
+
+    pub(super) fn free_anchor_row(&mut self, cfg: &Config, r: R, label: &str, accent: C) {
+        let screen = R::new(r.right() - 180.0, r.y + 12.0, 164.0, r.h - 24.0);
+        self.label_fit(r, label, Some("Click an edge or corner preset to snap the floating island"), screen.w + 32.0);
+        self.cv.fill_rrect(screen, 8.0 * self.round, C::WHITE.a(0.04));
+        self.cv.stroke_rrect(screen, 8.0 * self.round, C::WHITE.a(0.14), 1.0);
+        let pad_x = 18.0;
+        let pad_y = 14.0;
+        let inner = screen.inset(pad_x, pad_y);
+        for (idx, &(ax, ay, _)) in crate::config::FREE_ANCHORS.iter().enumerate() {
+            let cx = inner.x + inner.w * ax;
+            let cy = inner.y + inner.h * ay;
+            let act = Act::FreeAnchor(idx);
+            let hit = R::centered(cx, cy, 28.0, 20.0);
+            self.s.hits.push((hit, act));
+            let active = cfg.free_anchor == idx;
+            let hot = hovered(self.s, act);
+            let pill = R::centered(cx, cy, if active { 22.0 } else { 14.0 }, if active { 8.0 } else { 6.0 });
+            let col = if active {
+                accent
+            } else if hot {
+                C::WHITE.a(0.42)
+            } else {
+                C::WHITE.a(0.16)
+            };
+            self.cv.fill_rrect(pill, pill.h / 2.0, col);
+        }
+        if cfg.free_move && cfg.free_anchor >= crate::config::FREE_ANCHORS.len() {
+            let (fx, fy) = cfg.free_pos();
+            let cx = inner.x + inner.w * fx.clamp(0.0, 1.0);
+            let cy = inner.y + inner.h * fy.clamp(0.0, 1.0);
+            let pill = R::centered(cx, cy, 18.0, 7.0);
+            self.cv.fill_rrect(pill, 3.5, accent.a(0.85));
+        }
     }
 }

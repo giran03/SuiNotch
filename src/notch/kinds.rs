@@ -14,12 +14,29 @@ pub enum Page {
     Todo,
     Calendar,
     Stats,
+    System,
+    Mixer,
+    Notes,
+    Clock,
     /// Temporary page; not part of the configurable permanent pages in ALL.
     Updates,
 }
 
 impl Page {
-    pub const ALL: [Page; 8] = [Page::Music, Page::Timer, Page::Water, Page::Shelf, Page::Clipboard, Page::Todo, Page::Calendar, Page::Stats];
+    pub const ALL: [Page; 12] = [
+        Page::Music,
+        Page::Timer,
+        Page::Water,
+        Page::Shelf,
+        Page::Clipboard,
+        Page::Todo,
+        Page::Calendar,
+        Page::Stats,
+        Page::System,
+        Page::Mixer,
+        Page::Notes,
+        Page::Clock,
+    ];
     /// Stable name used in settings.
     pub fn key(self) -> &'static str {
         match self {
@@ -31,6 +48,10 @@ impl Page {
             Page::Todo => "todo",
             Page::Calendar => "calendar",
             Page::Stats => "stats",
+            Page::System => "system",
+            Page::Mixer => "mixer",
+            Page::Notes => "notes",
+            Page::Clock => "clock",
             Page::Updates => "updates",
         }
     }
@@ -46,6 +67,10 @@ impl Page {
             Page::Todo => icon::CHECK,
             Page::Calendar => icon::CALENDAR,
             Page::Stats => icon::CHART,
+            Page::System => '\u{E9D9}',
+            Page::Mixer => '\u{E767}',
+            Page::Notes => '\u{E70B}',
+            Page::Clock => '\u{E823}',
             Page::Updates => '\u{E895}',
         }
     }
@@ -59,6 +84,10 @@ impl Page {
             Page::Todo => "To-do",
             Page::Calendar => "Calendar",
             Page::Stats => "Stats",
+            Page::System => "System",
+            Page::Mixer => "Mixer",
+            Page::Notes => "Notes",
+            Page::Clock => "Clock",
             Page::Updates => "Updates",
         }
     }
@@ -73,7 +102,27 @@ impl Page {
             Page::Todo => (600.0, 250.0),
             Page::Calendar => (640.0, 268.0),
             Page::Stats => (600.0, 226.0),
+            Page::System => (620.0, 224.0),
+            Page::Mixer => (600.0, 224.0),
+            Page::Notes => (600.0, 234.0),
+            Page::Clock => (600.0, 214.0),
             Page::Updates => (600.0, 236.0),
+        }
+    }
+
+    /// Expanded size in DIPs when anchored vertically to the left or right screen edge.
+    pub fn vertical_size(self, lyrics_view: bool) -> (f32, f32) {
+        match self {
+            Page::Music if lyrics_view => (340.0, 420.0),
+            Page::Music => (320.0, 340.0),
+            Page::Timer => (310.0, 330.0),
+            Page::Water => (310.0, 320.0),
+            Page::Shelf | Page::Clipboard => (320.0, 360.0),
+            Page::Todo => (320.0, 390.0),
+            Page::Calendar => (340.0, 410.0),
+            Page::Stats => (320.0, 360.0),
+            Page::System | Page::Mixer | Page::Notes => (320.0, 380.0),
+            Page::Clock | Page::Updates => (310.0, 340.0),
         }
     }
 }
@@ -111,9 +160,11 @@ pub enum Hit {
     UpdateNotes,
     Body,
     PageDot(Page),
+    Pin,
     Settings,
     Prev,
     PlayPause,
+    MusicArt,
     Next,
     Seek,
     /// Cycles to the next open player.
@@ -149,6 +200,7 @@ pub enum Hit {
     PomoSkip,
     PomoPhase(u8),
     Drink,
+    DrinkHalf,
     WaterUndo,
     ShelfItem(usize),
     ClipItem(usize),
@@ -180,6 +232,17 @@ pub enum Hit {
     CalToday,
     CalDay(NaiveDate),
     CalAdd,
+    MixerVol(usize),
+    MixerMute(usize),
+    NoteAdd,
+    NoteField,
+    NoteCopy(u64),
+    NoteDelete(u64),
+    NotePaste,
+    ClockAdd,
+    ClockPreset(usize),
+    ClockDelete(usize),
+    ClockCopy(usize),
     AlertPrimary,
     AlertSecondary,
     AlertClose,
@@ -190,6 +253,8 @@ pub enum EditTarget {
     NewTask,
     Rename(u64),
     ReminderTime,
+    NewNote,
+    EditNote(u64),
 }
 
 #[derive(Clone, Debug)]

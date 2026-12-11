@@ -53,7 +53,7 @@ const IN_NOTCH_CHROME: f32 = 88.0;
 const MAX_IN_NOTCH_W: f32 = 560.0;
 /// Largest notch outline (the Calendar / lyrics pages), used to size the drawing buffer once.
 const MAX_NOTCH_W: f32 = 700.0;
-const MAX_NOTCH_H: f32 = 280.0;
+const MAX_NOTCH_H: f32 = 440.0;
 const MORPH_SPRINGS: usize = 6;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -72,6 +72,15 @@ const ALERT_TIMEOUT: Duration = Duration::from_secs(25);
 const IDLE_MASCOT_S: u32 = 20;
 const LOW_BATTERY: u8 = 20;
 const STARTUP_GRACE_S: i64 = 300;
+pub struct IslandDrag {
+    pub start_cursor: (i32, i32),
+    pub start_body: (i32, i32),
+    pub active: bool,
+    pub snap_anchor: Option<usize>,
+    pub alt_held: bool,
+    pub side: SideEdge,
+}
+
 pub struct Notch {
     pub hwnd: HWND,
     surface: Surface,
@@ -89,6 +98,10 @@ pub struct Notch {
     pub page_pos: Spring,
     /// Space between the screen edge and the notch; only a floating notch has any.
     pub gap: Spring,
+    /// Normalized screen position `(0.0..=1.0)` when `free_move` is enabled.
+    pub pos_x: Spring,
+    pub pos_y: Spring,
+    pub island_drag: Option<IslandDrag>,
     pub pill_w: Spring,
     pub pill_inline_w: f32,
     pub pill_alpha: Spring,
@@ -107,6 +120,7 @@ pub struct Notch {
     pub marquee: bool,
     pub expanded: bool,
     pub hovering: bool,
+    pub page_bar_hover: Spring,
     pub hud: Option<(Hud, Instant)>,
     pub alert: Option<(AlertKind, Instant)>,
     pub hits: Vec<(R, Hit)>,
@@ -155,6 +169,11 @@ pub struct Notch {
     pub due_edit: Option<u64>,
     pub cal_month: (i32, u32),
     pub cal_sel: NaiveDate,
+    pub mixer_sessions: Vec<crate::sys::MixerSession>,
+    pub mixer_refreshed: Option<Instant>,
+    pub mixer_bars: Vec<R>,
+    pub mixer_drag: Option<usize>,
+    pub clock_picker: bool,
     pub mascot: Mascot,
     pub glass: crate::glass::host::Host,
     pub idle_mode: bool,
@@ -181,6 +200,7 @@ impl Notch {
         let monitor = sys::pick_monitor(crate::profile::display_override().or(cfg.display.clone()).as_deref()).unwrap_or(Monitor {
             device: String::new(),
             rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work_rect: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
             top: 0,
             primary: true,
             scale: 1.0,
@@ -212,6 +232,7 @@ impl Notch {
             )?
         };
         let (anim_r, anim_z) = cfg.animation();
+        let (fx, fy) = cfg.free_pos();
         let today = Local::now().date_naive();
         Ok(Notch {
             hwnd,
@@ -226,8 +247,11 @@ impl Notch {
             page: Notch::pages(cfg).first().copied().unwrap_or(Page::Music),
             update_return_page: None,
             update_preview: None,
-            page_pos: Spring::new(0.0, 0.42, 0.88),
+            page_pos: Spring::new(0.0, 0.28, 0.86),
             gap: Spring::new(cfg.gap_px(), anim_r, 1.0),
+            pos_x: Spring::new(fx, 0.24, 0.88),
+            pos_y: Spring::new(fy, 0.24, 0.88),
+            island_drag: None,
             pill_w: Spring::new(0.0, 0.42, 0.8),
             pill_inline_w: 0.0,
             pill_alpha: Spring::new(0.0, 0.3, 1.0),
@@ -241,6 +265,7 @@ impl Notch {
             marquee: false,
             expanded: false,
             hovering: false,
+            page_bar_hover: Spring::new(0.0, 0.22, 0.85),
             hud: None,
             alert: None,
             hits: Vec::new(),
@@ -282,6 +307,11 @@ impl Notch {
             due_edit: None,
             cal_month: (today.year(), today.month()),
             cal_sel: today,
+            mixer_sessions: Vec::new(),
+            mixer_refreshed: None,
+            mixer_bars: Vec::new(),
+            mixer_drag: None,
+            clock_picker: false,
             mascot: Mascot::new(),
             glass: Default::default(),
             idle_mode: false,
@@ -317,12 +347,40 @@ impl Notch {
         R::new(self.win.0 / 2.0 - w / 2.0, 0.0, w, self.h.value.max(1.0))
     }
 
+    pub fn ordered_pages(cfg: &Config) -> Vec<Page> {
+        let mut out = Vec::new();
+        for key in &cfg.page_order {
+            if let Some(p) = Page::ALL.iter().copied().find(|p| p.key() == key) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        for p in Page::ALL {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
     pub fn pages(cfg: &Config) -> Vec<Page> {
-        Page::ALL.iter().copied().filter(|p| cfg.page_shown(p.key()) && (*p != Page::Clipboard || cfg.clipboard_history)).collect()
+        Self::ordered_pages(cfg)
+            .into_iter()
+            .filter(|p| cfg.page_shown(p.key()) && (*p != Page::Clipboard || cfg.clipboard_history))
+            .collect()
+    }
+
+    pub fn top_pad(&self, cfg: &Config) -> f32 {
+        if cfg.free_move || (cfg.is_positioned() && self.pos_y.value > 0.05) {
+            SHADOW
+        } else {
+            self.gap.value.max(0.0)
+        }
     }
 
     /// The first MORPH_SPRINGS change the notch outline or slide pages; the rest are small fades.
-    fn springs(&mut self) -> [&mut Spring; 20] {
+    fn springs(&mut self) -> [&mut Spring; 23] {
         [
             &mut self.w,
             &mut self.h,
@@ -330,6 +388,8 @@ impl Notch {
             &mut self.open,
             &mut self.page_pos,
             &mut self.gap,
+            &mut self.pos_x,
+            &mut self.pos_y,
             &mut self.pill_w,
             &mut self.pill_alpha,
             &mut self.line_fade,
@@ -343,6 +403,7 @@ impl Notch {
             &mut self.tip_x,
             &mut self.tip_y,
             &mut self.pill_h,
+            &mut self.page_bar_hover,
             &mut self.glass.lift,
         ]
     }
@@ -350,45 +411,171 @@ impl Notch {
 
 // ------------------------------------------------------------------ geometry
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClosedMode {
+    Music,
+    Focus,
+    Event(String, i64),
+    Clock,
+}
+
+/// Next calendar event or due reminder starting within `event_countdown_min`.
+pub fn upcoming_event(app: &App) -> Option<(String, i64)> {
+    let min_win = app.cfg.event_countdown_min as i64;
+    if min_win <= 0 {
+        return None;
+    }
+    let now = crate::store::now();
+    let max_at = now + min_win * 60;
+    let cal = app.calendar.iter()
+        .filter(|ev| ev.start > now && ev.start <= max_at)
+        .min_by_key(|ev| ev.start)
+        .map(|ev| (ev.title.clone(), ((ev.start - now + 59) / 60).max(1)));
+    let todo = app.todos.items.iter()
+        .filter(|t| !t.done)
+        .filter_map(|t| t.due.filter(|&d| d > now && d <= max_at).map(|d| (t.title.clone(), ((d - now + 59) / 60).max(1))))
+        .min_by_key(|(_, mins)| *mins);
+    match (cal, todo) {
+        (Some(a), Some(b)) => Some(if a.1 <= b.1 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+pub fn closed_mode(app: &App) -> ClosedMode {
+    let has_music = app.cfg.music_shown() && app.media.is_some();
+    let has_focus = app.focus_running();
+    let event = upcoming_event(app);
+    match app.cfg.closed_priority {
+        1 => {
+            if has_focus { ClosedMode::Focus }
+            else if has_music { ClosedMode::Music }
+            else if let Some((t, m)) = event { ClosedMode::Event(t, m) }
+            else { ClosedMode::Clock }
+        }
+        2 => {
+            if let Some((t, m)) = event { ClosedMode::Event(t, m) }
+            else if has_music { ClosedMode::Music }
+            else if has_focus { ClosedMode::Focus }
+            else { ClosedMode::Clock }
+        }
+        3 => ClosedMode::Clock,
+        _ => {
+            if has_music { ClosedMode::Music }
+            else if has_focus { ClosedMode::Focus }
+            else if let Some((t, m)) = event { ClosedMode::Event(t, m) }
+            else { ClosedMode::Clock }
+        }
+    }
+}
+
 fn has_activity(app: &App) -> bool {
-    app.media.as_ref().is_some_and(|m| m.info.playing) || app.focus_running()
+    matches!(closed_mode(app), ClosedMode::Music | ClosedMode::Focus | ClosedMode::Event(_, _))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideEdge {
+    None,
+    Left,
+    Right,
+}
+
+/// Left or right screen edge when the notch is anchored to a side, whether closed or open.
+pub fn side_anchor(app: &App) -> SideEdge {
+    if !app.cfg.is_positioned() {
+        return SideEdge::None;
+    }
+    if let Some(drag) = app.notch.island_drag.as_ref() {
+        return drag.side;
+    }
+    match app.cfg.free_anchor {
+        3 => return SideEdge::Left,
+        4 => return SideEdge::Right,
+        _ => {}
+    }
+    let (nx, ny) = (app.notch.pos_x.target, app.notch.pos_y.target);
+    if (0.08..=0.92).contains(&ny) {
+        if nx <= 0.08 {
+            return SideEdge::Left;
+        }
+        if nx >= 0.92 {
+            return SideEdge::Right;
+        }
+    }
+    SideEdge::None
+}
+
+pub fn side_edge(app: &App) -> SideEdge {
+    if app.notch.expanded {
+        SideEdge::None
+    } else {
+        side_anchor(app)
+    }
 }
 
 /// Target outline (w, h, bottom radius) for the current state.
 fn target_shape(app: &App) -> (f32, f32, f32) {
     let n = &app.notch;
     let round = app.cfg.roundness();
+    let side = side_edge(app);
+    let anchor = side_anchor(app);
     let (w, h, r) = if n.alert.is_some() {
-        (410.0, 108.0, 28.0)
-    } else if n.hud.is_some() {
-        if app.cfg.hud_style == 1 {
+        if anchor != SideEdge::None {
+            (236.0, 178.0, 26.0)
+        } else {
+            (410.0, 108.0, 28.0)
+        }
+    } else if let Some((hud, _)) = &n.hud {
+        if anchor != SideEdge::None {
+            match hud {
+                Hud::Volume { .. } | Hud::Brightness(_) | Hud::Battery { .. } => (56.0, 178.0, 22.0),
+                Hud::Caps(_) | Hud::Language { .. } => (56.0, 112.0, 22.0),
+                Hud::Wifi { .. } | Hud::Headphones { .. } | Hud::Clipboard { .. } => (168.0, 96.0, 22.0),
+            }
+        } else if app.cfg.hud_style == 1 {
             (400.0, 46.0, 19.0)
         } else {
             (310.0, 36.0, 15.0)
         }
     } else if n.expanded || n.drag_over {
         let page = n.shown_page();
-        let (w, h) = page.size((n.lyrics_view || n.recent_view) && page == Page::Music);
+        let lyrics = (n.lyrics_view || n.recent_view) && page == Page::Music;
+        let (w, h) = if anchor != SideEdge::None {
+            page.vertical_size(lyrics)
+        } else {
+            page.size(lyrics)
+        };
         (w, h, 30.0)
+    } else if side != SideEdge::None {
+        if app.cfg.minimal && !has_activity(app) {
+            (8.0, 110.0, 4.0)
+        } else {
+            (52.0, 134.0, 22.0)
+        }
     } else if app.cfg.minimal && !has_activity(app) {
         (170.0, 5.0, 2.5)
-    } else if app.media.is_some() {
-        // Wide enough for the artwork, the song title and the equalizer; a lyric line shown inside
-        // the notch widens it further.
-        let in_notch = app.cfg.lyric_look().in_notch() && n.pill_alpha.target > 0.5;
-        let lyric_w = if in_notch { n.pill_inline_w + IN_NOTCH_CHROME } else { 0.0 };
-        (lyric_w.clamp(360.0, MAX_IN_NOTCH_W), 32.0, 13.0)
-    } else if app.focus_running() {
-        (250.0, 32.0, 13.0)
     } else {
-        (196.0, 32.0, 13.0)
+        match closed_mode(app) {
+            ClosedMode::Music => {
+                // Wide enough for the artwork, the song title and the equalizer; a lyric line shown inside
+                // the notch widens it further.
+                let in_notch = app.cfg.lyric_look().in_notch() && n.pill_alpha.target > 0.5;
+                let lyric_w = if in_notch { n.pill_inline_w + IN_NOTCH_CHROME } else { 0.0 };
+                (lyric_w.clamp(360.0, MAX_IN_NOTCH_W), 32.0, 13.0)
+            }
+            ClosedMode::Focus => (250.0, 32.0, 13.0),
+            ClosedMode::Event(_, _) => (300.0, 32.0, 13.0),
+            ClosedMode::Clock => (196.0, 32.0, 13.0),
+        }
     };
     (w, h, (r * round).min(h / 2.0))
 }
 
-/// Notch outline. Docked has concave shoulders blending into the top screen edge; Floating
-/// rounds the top corners as well; Flat keeps them square.
-pub fn outline(cv: &Canvas, body: R, radius: f32, style: NotchStyle) -> Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+/// Notch outline. Docked has concave shoulders blending into the screen edge; Floating
+/// rounds every corner; Flat keeps the edge-facing corners square.
+pub fn outline(cv: &Canvas, body: R, radius: f32, style: NotchStyle, side: SideEdge) -> Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    if side != SideEdge::None {
+        return side_outline(cv, body, radius, style, side);
+    }
     if style != NotchStyle::Docked {
         return plain_outline(cv, body, radius, style == NotchStyle::Floating);
     }
@@ -404,6 +591,52 @@ pub fn outline(cv: &Canvas, body: R, radius: f32, style: NotchStyle) -> Option<w
         .arc_to(x1, y1 - r, r, false)
         .line_to(x1, f)
         .quad(x1, 0.0, x1 + f, 0.0);
+    Some(p.finish(true))
+}
+
+fn side_outline(cv: &Canvas, body: R, radius: f32, style: NotchStyle, side: SideEdge) -> Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    if style == NotchStyle::Floating {
+        return plain_outline(cv, body, radius, true);
+    }
+    let (x0, x1, y0, y1) = (body.x, body.right(), body.y, body.bottom());
+    let r = radius.min(body.w * 0.48).min(body.h * 0.45).max(0.5);
+    let f = if style == NotchStyle::Docked { FLARE.min(body.w * 0.6).max(0.5) } else { 0.0 };
+    let mut p = cv.path()?;
+    match side {
+        SideEdge::Left => {
+            if f > 0.0 {
+                p.move_to(x0, y0 - f).quad(x0, y0, x0 + f, y0);
+            } else {
+                p.move_to(x0, y0);
+            }
+            p.line_to(x1 - r, y0)
+                .arc_to(x1, y0 + r, r, false)
+                .line_to(x1, y1 - r)
+                .arc_to(x1 - r, y1, r, false);
+            if f > 0.0 {
+                p.line_to(x0 + f, y1).quad(x0, y1, x0, y1 + f);
+            } else {
+                p.line_to(x0, y1);
+            }
+        }
+        SideEdge::Right => {
+            if f > 0.0 {
+                p.move_to(x1, y0 - f).quad(x1, y0, x1 - f, y0);
+            } else {
+                p.move_to(x1, y0);
+            }
+            p.line_to(x0 + r, y0)
+                .arc_to(x0, y0 + r, r, true)
+                .line_to(x0, y1 - r)
+                .arc_to(x0 + r, y1, r, true);
+            if f > 0.0 {
+                p.line_to(x1 - f, y1).quad(x1, y1, x1, y1 + f);
+            } else {
+                p.line_to(x1, y1);
+            }
+        }
+        SideEdge::None => return plain_outline(cv, body, radius, true),
+    }
     Some(p.finish(true))
 }
 
@@ -536,11 +769,19 @@ pub fn notice(app: &mut App, text: &str) {
 }
 
 pub fn config_changed(app: &mut App, old: &Config) {
-    if !app.cfg.lyrics_pill { app.notch.lyrics_view = false; }
+    if !app.cfg.lyrics_pill || !app.cfg.music_shown() { app.notch.lyrics_view = false; }
+    if !app.cfg.music_shown() {
+        app.notch.recent_view = false;
+        app.notch.marquee = false;
+    }
     // A lookup ahead planned under the old choices must not run once any of them is turned off.
     let c = &app.cfg;
     let turned_off = |was: bool, now: bool| was && !now;
-    if turned_off(old.lyrics_pill, c.lyrics_pill) || turned_off(old.lyrics_prefetch, c.lyrics_prefetch) || turned_off(old.lyrics_cache, c.lyrics_cache)
+    if turned_off(old.music_shown(), c.music_shown()) {
+        app.notch.pill_alpha.snap(0.0);
+    }
+    if turned_off(old.music_shown(), c.music_shown())
+        || turned_off(old.lyrics_pill, c.lyrics_pill) || turned_off(old.lyrics_prefetch, c.lyrics_prefetch) || turned_off(old.lyrics_cache, c.lyrics_cache)
         || turned_off(old.lyrics_fallback, c.lyrics_fallback) || turned_off(old.lyrics_learn, c.lyrics_learn) || old.lyrics_sources != c.lyrics_sources
     {
         crate::lyrics_prefetch::cancel();
@@ -572,7 +813,8 @@ pub fn config_changed(app: &mut App, old: &Config) {
     if old.display_follow_mouse != app.cfg.display_follow_mouse {
         sync_cursor_timer(app);
     }
-    if old.hidden_pages != app.cfg.hidden_pages || old.clipboard_history != app.cfg.clipboard_history {
+    app.gfx.apply_style(app.cfg.font_family, app.cfg.ui_density);
+    if old.hidden_pages != app.cfg.hidden_pages || old.clipboard_history != app.cfg.clipboard_history || old.page_order != app.cfg.page_order || old.compact_tabs != app.cfg.compact_tabs {
         leave_hidden_page(app);
     }
     if old.clipboard_limit != app.cfg.clipboard_limit {
@@ -606,10 +848,24 @@ pub fn update_tab_visible(app: &App) -> bool {
 pub fn visible_pages(app: &App) -> Vec<Page> {
     let shown = Notch::pages(&app.cfg);
     let current = app.notch.shown_page();
-    let mut pages: Vec<Page> = Page::ALL.iter().copied().filter(|p| shown.contains(p) || *p == current).collect();
+    let keep_compact = |p: Page| {
+        if !app.cfg.compact_tabs || p == current {
+            return true;
+        }
+        match p {
+            Page::Music => app.media.is_some(),
+            Page::Shelf => !app.shelf.items.is_empty(),
+            Page::Clipboard => !app.clips.items.is_empty(),
+            _ => true,
+        }
+    };
+    let mut pages: Vec<Page> = shown.iter().copied().filter(|&p| keep_compact(p)).collect();
+    if !pages.contains(&current) && current != Page::Updates {
+        pages.push(current);
+    }
     if update_tab_visible(app) { pages.push(Page::Updates); }
     if pages.is_empty() {
-        vec![Page::Music]
+        if !shown.is_empty() { shown } else { vec![Page::Music] }
     } else {
         pages
     }
@@ -751,7 +1007,7 @@ fn handle(app: &mut App, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRE
                     unsafe { KillTimer(Some(app.notch.hwnd), T_LEAVE).ok() };
                     let editing = app.notch.page == Page::Todo && app.notch.field.as_ref().is_some_and(|f| !f.text.is_empty());
                     let busy = editing || app.notch.own_drag || app.notch.drag_over || app.notch.menu_open;
-                    if !app.notch.hovering && !busy {
+                    if !app.notch.hovering && !busy && !app.cfg.pin_open {
                         collapse(app);
                     }
                 }
@@ -773,28 +1029,32 @@ fn handle(app: &mut App, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRE
             Some(LRESULT(0))
         }
         WM_MOUSEMOVE => {
-            let (x, y) = point(lparam, scale, app.notch.gap.value);
+            let (x, y) = point(lparam, scale, effective_top_pad(app));
             on_mouse_move(app, x, y);
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE => {
-            if app.notch.pressed.is_none() {
+            if app.notch.pressed.is_none() && app.notch.island_drag.is_none() {
                 on_mouse_leave(app);
             }
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => {
-            let (x, y) = point(lparam, scale, app.notch.gap.value);
+            let (x, y) = point(lparam, scale, effective_top_pad(app));
             on_button_down(app, x, y);
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
-            let (x, y) = point(lparam, scale, app.notch.gap.value);
+            let (x, y) = point(lparam, scale, effective_top_pad(app));
             on_button_up(app, x, y);
             Some(LRESULT(0))
         }
+        WM_MBUTTONUP => {
+            on_middle_click(app);
+            Some(LRESULT(0))
+        }
         WM_LBUTTONDBLCLK => {
-            let (x, y) = point(lparam, scale, app.notch.gap.value);
+            let (x, y) = point(lparam, scale, effective_top_pad(app));
             on_double_click(app, x, y);
             Some(LRESULT(0))
         }
@@ -802,6 +1062,7 @@ fn handle(app: &mut App, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRE
             app.notch.pressed = None;
             app.notch.vol_drag = false;
             app.notch.seek_drag = None;
+            app.notch.island_drag = None;
             request_frame(app);
             Some(LRESULT(0))
         }
@@ -830,6 +1091,12 @@ fn handle(app: &mut App, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRE
             Some(LRESULT(0))
         }
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xffff) == WA_INACTIVE as usize && app.cfg.keep_open_on_leave && !app.cfg.pin_open && app.notch.expanded && !app.notch.menu_open && !app.notch.own_drag {
+                collapse(app);
+            }
+            Some(LRESULT(0))
+        }
         WM_POWERBROADCAST => {
             if wparam.0 as u32 == PBT_POWERSETTINGCHANGE {
                 on_power(app, lparam);
@@ -846,6 +1113,14 @@ fn handle(app: &mut App, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRE
             crate::settings::refresh(app);
             accent_changed(app);
             None
+        }
+        WM_CLOSE => {
+            collapse(app);
+            Some(LRESULT(0))
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            Some(LRESULT(0))
         }
         WM_DWMCOLORIZATIONCOLORCHANGED => {
             accent_changed(app);

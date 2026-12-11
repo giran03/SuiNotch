@@ -18,9 +18,13 @@ fn fixture() -> App {
         hwnd,
         rt: None,
         page: SOUNDS_PAGE,
+        custom_page: crate::notch::Page::Music,
         scroll: Spring::new(0.0, 0.32, 1.0),
+        outline_scroll: Spring::new(0.0, 0.2, 1.0),
         content_h: 0.0,
         outline: Vec::new(),
+        outline_area: None,
+        outline_drag: None,
         hits: Vec::new(),
         hover: None,
         pressed: None,
@@ -29,6 +33,7 @@ fn fixture() -> App {
         side_sel: Spring::new(SOUNDS_PAGE as f32, 0.3, 0.86),
         monitors: Vec::new(),
         query: String::new(),
+        search_focused: false,
         diag: diag::Diag::default(),
         confirm_reset: false,
         sound: State::default(),
@@ -37,6 +42,10 @@ fn fixture() -> App {
         mouse_tracked: false,
         drag: None,
         scroll_drag: None,
+        page_drag: None,
+        page_card_geom: None,
+        page_offsets: HashMap::new(),
+        page_lift: Spring::new(0.0, 0.25, 0.85),
         mouse: (-1.0, -1.0),
         last: Instant::now(),
         scale: 1.0,
@@ -47,10 +56,17 @@ fn fixture() -> App {
         todos: Default::default(),
         water: Default::default(),
         shelf: Default::default(),
+        notes: Default::default(),
+        sys_metrics: Default::default(),
+        cpu_history: Vec::new(),
+        ram_history: Vec::new(),
+        cpu_prev: None,
+        sys_sampled_at: std::time::Instant::now(),
         audio: None,
         media: None,
         artwork: None,
         art_color: None,
+        art_colors: None,
         lyrics: Vec::new(),
         lyrics_key: 0,
         lyrics_source: None,
@@ -99,7 +115,7 @@ fn snapshot(app: &mut App, name: &str, scale: f32) {
         s.outline.clear();
         let mut ui = Ui { cv: &mut cv, s: &mut s, y: 0.0, x: SIDEBAR + CONTENT_PAD, w: W - SIDEBAR - CONTENT_PAD * 2.0, row_index: 0, moving: false, dt: 0.016, round: 1.0, page_start: 0.0 };
         ui.page(app);
-        super::super::draw_sidebar(&cv, &mut s, 1.0, C::hex(app.cfg.accent_rgb()));
+        super::super::draw_sidebar(&mut cv, &mut s, 1.0, C::hex(app.cfg.accent_rgb()));
         super::super::draw_title_buttons(&cv, &mut s);
         rt.EndDraw(None, None).unwrap();
         let path = config::data_dir().join(format!("{name}-{scale}.png"));

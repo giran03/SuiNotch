@@ -151,6 +151,7 @@ const TRANSITION_GAP: std::time::Duration = std::time::Duration::from_secs(30 * 
 
 /// Notes that `next` followed the song on screen, so its lyrics can be fetched ahead next time.
 fn learn_transition(app: &mut App, next: &crate::events::MediaInfo) {
+    if !app.cfg.music_shown() { return; }
     let Some(prev) = app.media.as_ref() else { return };
     let paused_long = !prev.info.playing && prev.at.elapsed() > TRANSITION_GAP;
     // Only songs in one automatic player: a browser tab or a podcast after a song must never become
@@ -187,6 +188,7 @@ pub(super) fn on_event(app: &mut App, ev: Event) -> bool {
         }
         Event::Artwork { key, art } => {
             app.art_color = art.as_ref().and_then(|a| a.color);
+            app.art_colors = art.as_ref().and_then(|a| a.colors);
             app.artwork = art.and_then(|a| app.gfx.bitmap_from_pixels(&a)).map(|s| (key, s));
             app.notch.art = None;
             true

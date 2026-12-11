@@ -1,17 +1,23 @@
 //! Settings search: an index of every setting by the page it lives on, matched against what is typed.
 //! A test keeps the labels here in step with the ones the pages draw.
 
-use super::{ABOUT_PAGE, CATEGORIES, CHANGELOG_PAGE, DIAG_PAGE, SOUNDS_PAGE};
+use super::{ABOUT_PAGE, CATEGORIES, CHANGELOG_PAGE, CUSTOMIZE_PAGE, DIAG_PAGE, SOUNDS_PAGE};
+use crate::notch::Page;
 
 pub(super) struct Entry {
     pub page: usize,
+    pub sub_page: Option<Page>,
     pub label: &'static str,
     /// Words people may look for that the label doesn't contain.
     pub keywords: &'static str,
 }
 
 const fn e(page: usize, label: &'static str, keywords: &'static str) -> Entry {
-    Entry { page, label, keywords }
+    Entry { page, sub_page: None, label, keywords }
+}
+
+const fn ep(sub_page: Page, label: &'static str, keywords: &'static str) -> Entry {
+    Entry { page: CUSTOMIZE_PAGE, sub_page: Some(sub_page), label, keywords }
 }
 
 pub(super) const INDEX: &[Entry] = &[
@@ -31,7 +37,14 @@ pub(super) const INDEX: &[Entry] = &[
     e(0, "To-do", "page tab notch show hide tasks"),
     e(0, "Calendar", "page tab notch show hide"),
     e(0, "Stats", "page tab notch show hide streaks"),
+    e(0, "System", "page tab notch show hide cpu ram battery bluetooth"),
+    e(0, "Mixer", "page tab notch show hide audio volume apps"),
+    e(0, "Notes", "page tab notch show hide scratchpad memo"),
+    e(0, "Clock", "page tab notch show hide world timezone"),
+    e(0, "Compact tab bar", "hide empty idle tabs"),
     e(0, "Size", "notch bigger smaller scale"),
+    e(0, "Closed notch priority", "music focus event clock"),
+    e(0, "Event countdown", "calendar reminder upcoming minutes"),
     e(0, "Minimal notch", "thin line idle"),
     e(0, "Tooltips", "hints hover help labels buttons"),
     e(0, "Sui mascot", "droplet character"),
@@ -42,13 +55,18 @@ pub(super) const INDEX: &[Entry] = &[
     e(1, "Main display", "monitor screen primary"),
     e(1, "Follow the active window", "monitor screen move multi"),
     e(1, "Follow the mouse", "monitor screen cursor pointer move multi"),
+    e(1, "Click to open", "hover click expand notch"),
     e(1, "Open on hover", "click expand"),
+    e(1, "Keep open when pointer leaves", "stay open click outside escape"),
+    e(1, "Pin notch open", "pin open stay expanded lock"),
     e(1, "Hover delay", "wait expand"),
     e(1, "Hover close delay", "wait leave collapse hide"),
     e(2, "Accent colour", "color theme swatch"),
     e(2, "Use the Windows accent colour", "color system theme"),
     e(2, "Notch style", "docked floating flat"),
     e(2, "Floating gap", "space edge distance"),
+    e(2, "Free move", "drag island anywhere snap edges corners alt"),
+    e(2, "Screen anchor", "top bottom sides corners preset position"),
     e(2, "Corner roundness", "radius soft round"),
     e(2, "Surface style", "liquid glass midnight black white solid translucent transparent"),
     e(2, "Live capture", "live glass refraction screen"),
@@ -81,8 +99,15 @@ pub(super) const INDEX: &[Entry] = &[
     e(2, "Droplet split and merge", "flow melt lyric effect"),
     e(2, "Prism hover", "colour fringing effect"),
     e(2, "Accent bleed", "album artwork tint effect"),
+    e(2, "Colors from the playing song", "synced gradient cover art live glass"),
+    e(2, "Animate song gradient", "gradient angle drift animation"),
+    e(2, "Song tint intensity", "cover art gradient strength"),
     e(2, "Shadow", "drop"),
+    e(2, "Text drop shadow", "text shadow legibility glass outline"),
+    e(2, "Shadow on icons", "icon drop shadow"),
     e(2, "Animation style", "motion spring bouncy"),
+    e(2, "Font family", "typography font segoe consolas bahnschrift"),
+    e(2, "UI density", "compact spacious comfortable scale"),
     e(2, "Time format", "clock 12 24 hour"),
     e(ABOUT_PAGE, "Preview Updates tab", "debug test download install simulation"),
     e(ABOUT_PAGE, "Test volume HUD", "debug preview audio"),
@@ -106,6 +131,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(3, "Second line", "romaji translation next line pill lyrics auto"),
     e(3, "Under each line in the panel", "romaji translation lyrics panel"),
     e(3, "Equalizer animation", "bars visualizer"),
+    e(3, "Visualizer style", "bars mirror pulse audio equalizer"),
     e(3, "Artwork glow", "cover album tint colour"),
     e(3, "Show player name", "spotify apple music source"),
     e(3, "Lyrics come from LRCLIB", "privacy source service"),
@@ -157,6 +183,23 @@ pub(super) const INDEX: &[Entry] = &[
     e(CHANGELOG_PAGE, "Automatic updates", "install version changelog what's new"),
     e(ABOUT_PAGE, "Stored only on this PC", "data folder privacy"),
     e(DIAG_PAGE, "Diagnostics", "debug log troubleshoot problem bug fullscreen monitor"),
+    ep(Page::Music, "Music layout", "customize page art mirrored minimal lyrics"),
+    ep(Page::Music, "Spin artwork while playing", "music disc rotate cover"),
+    ep(Page::Timer, "Focus layout", "customize page ring bar zen timer"),
+    ep(Page::Water, "Water layout", "customize page droplet chart gauge"),
+    ep(Page::Water, "Display unit", "water liters milliliters glasses"),
+    ep(Page::Shelf, "Shelf layout", "customize page grid list strip"),
+    ep(Page::Clipboard, "Clipboard layout", "customize page cards list filter"),
+    ep(Page::Clipboard, "Click clip action", "clipboard copy close"),
+    ep(Page::Todo, "To-do layout", "customize page compact split columns"),
+    ep(Page::Todo, "Task sort order", "todo due time undone"),
+    ep(Page::Calendar, "Calendar layout", "customize page agenda mirrored month"),
+    ep(Page::Stats, "Stats layout", "customize page weekly chart cards"),
+    ep(Page::System, "System layout", "customize page cpu ram bluetooth bars"),
+    ep(Page::Mixer, "Mixer layout", "customize page audio apps volume"),
+    ep(Page::Notes, "Notes layout", "customize page scratchpad cards edit"),
+    ep(Page::Clock, "Clock layout", "customize page world timezone digital"),
+    ep(Page::Clock, "Show seconds", "clock time seconds"),
 ];
 
 /// Name of the page an entry lives on, as the sidebar shows it.
@@ -194,7 +237,15 @@ mod tests {
 
     #[test]
     fn every_label_is_one_the_pages_draw() {
-        let drawn = [include_str!("pages.rs"), include_str!("sounds.rs"), include_str!("glass.rs"), include_str!("../glass/mod.rs"), include_str!("../notch/kinds.rs")].join("\n");
+        let drawn = [
+            include_str!("pages.rs"),
+            include_str!("page_prefs.rs"),
+            include_str!("sounds.rs"),
+            include_str!("glass.rs"),
+            include_str!("../glass/mod.rs"),
+            include_str!("../notch/kinds.rs"),
+        ]
+        .join("\n");
         for entry in INDEX {
             assert!(drawn.contains(&format!("\"{}\"", entry.label)), "no page draws \"{}\"", entry.label);
             assert!(entry.page < CATEGORIES.len() || entry.page == DIAG_PAGE, "{} points at a missing page", entry.label);

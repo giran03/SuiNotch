@@ -13,11 +13,14 @@ use windows::Win32::Globalization::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -51,6 +54,14 @@ pub struct VolumeSourceChoice {
     pub label: String,
     pub selected: bool,
     pub icon: char,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MixerSession {
+    pub id: VolumeTargetId,
+    pub name: String,
+    pub level: f32,
+    pub muted: bool,
 }
 
 #[implement(IAudioEndpointVolumeCallback)]
@@ -361,6 +372,100 @@ impl Audio {
         }
     }
 
+    pub fn mixer_sessions(&self) -> Vec<MixerSession> {
+        let mut out = Vec::new();
+        let (master_lvl, master_mute) = self.get_master();
+        out.push(MixerSession {
+            id: VolumeTargetId::Master,
+            name: "Master".into(),
+            level: master_lvl,
+            muted: master_mute,
+        });
+        unsafe {
+            if let Ok(default_dev) = self.enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                if let Ok(mgr) = default_dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                    if let Ok(enum_sessions) = mgr.GetSessionEnumerator() {
+                        let count = enum_sessions.GetCount().unwrap_or(0);
+                        let mut seen = std::collections::HashSet::new();
+                        for i in 0..count {
+                            let Ok(control) = enum_sessions.GetSession(i) else { continue };
+                            let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue };
+                            let Ok(state) = control.GetState() else { continue };
+                            if state == AudioSessionStateExpired { continue; }
+                            let is_sys = control2.IsSystemSoundsSession() == S_OK;
+                            let pid = control2.GetProcessId().unwrap_or(0);
+                            let raw_name = if is_sys { "System Sounds".to_string() } else { process_name(pid) };
+                            if raw_name.is_empty() { continue; }
+                            let display = if is_sys { raw_name.clone() } else { format_app_name(&raw_name) };
+                            if !seen.insert(display.to_ascii_lowercase()) { continue; }
+                            let Ok(vol) = control.cast::<ISimpleAudioVolume>() else { continue };
+                            let level = vol.GetMasterVolume().unwrap_or(1.0);
+                            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                            out.push(MixerSession {
+                                id: VolumeTargetId::App { pid, name: raw_name },
+                                name: display,
+                                level,
+                                muted,
+                            });
+                            if out.len() >= 7 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_target_volume(&self, target: &VolumeTargetId, level: f32) {
+        let clamped = level.clamp(0.0, 1.0);
+        unsafe {
+            match target {
+                VolumeTargetId::Master => self.set_master(clamped),
+                VolumeTargetId::Device(id) => {
+                    if let Some(ep) = self.device_endpoint(id) {
+                        let _ = ep.SetMasterVolumeLevelScalar(clamped, &OWN_VOLUME_CONTEXT);
+                        if clamped > 0.0 {
+                            let _ = ep.SetMute(false, &OWN_VOLUME_CONTEXT);
+                        }
+                    }
+                }
+                VolumeTargetId::App { pid, name } => {
+                    for vol in self.find_sessions(*pid, name) {
+                        let _ = vol.SetMasterVolume(clamped, &OWN_VOLUME_CONTEXT);
+                        if clamped > 0.0 {
+                            let _ = vol.SetMute(false, &OWN_VOLUME_CONTEXT);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn toggle_target_mute(&self, target: &VolumeTargetId) {
+        unsafe {
+            match target {
+                VolumeTargetId::Master => self.toggle_mute_master(),
+                VolumeTargetId::Device(id) => {
+                    if let Some(ep) = self.device_endpoint(id) {
+                        let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        let _ = ep.SetMute(!muted, &OWN_VOLUME_CONTEXT);
+                    }
+                }
+                VolumeTargetId::App { pid, name } => {
+                    let sessions = self.find_sessions(*pid, name);
+                    if let Some(first) = sessions.first() {
+                        let muted = first.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        for vol in &sessions {
+                            let _ = vol.SetMute(!muted, &OWN_VOLUME_CONTEXT);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn toggle_mute_master(&self) {
         if let Some(ep) = &self.endpoint {
             let (_, muted) = self.get_master();
@@ -586,6 +691,127 @@ pub fn battery() -> (u8, bool, bool) {
     }
     let has = s.BatteryFlag != 128 && s.BatteryFlag != 255;
     (s.BatteryLifePercent.min(100), s.ACLineStatus == 1, has)
+}
+
+// ---------------------------------------------------------------- system monitor & bluetooth battery
+
+#[derive(Clone, Debug, Default)]
+pub struct SysMetrics {
+    pub cpu_pct: f32,
+    pub ram_pct: f32,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub disk_free_gb: f32,
+    pub disk_total_gb: f32,
+    pub uptime_s: u64,
+    pub battery: (u8, bool, bool),
+}
+
+fn filetime_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+static DISK_CACHE: std::sync::Mutex<(Option<std::time::Instant>, f32, f32)> =
+    std::sync::Mutex::new((None, 0.0, 0.0));
+
+pub fn system_metrics(prev_cpu: &mut Option<(u64, u64)>) -> SysMetrics {
+    let mut m = SysMetrics::default();
+    unsafe {
+        let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+            let i = filetime_u64(idle);
+            let total = filetime_u64(kernel).saturating_add(filetime_u64(user));
+            if let Some((pi, pt)) = *prev_cpu {
+                let di = i.saturating_sub(pi);
+                let dt = total.saturating_sub(pt);
+                if dt > 0 {
+                    m.cpu_pct = ((dt.saturating_sub(di)) as f32 / dt as f32 * 100.0).clamp(0.0, 100.0);
+                }
+            }
+            *prev_cpu = Some((i, total));
+        }
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut mem).is_ok() && mem.ullTotalPhys > 0 {
+            let total = mem.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+            let avail = mem.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+            m.ram_total_gb = total as f32;
+            m.ram_used_gb = (total - avail).max(0.0) as f32;
+            m.ram_pct = mem.dwMemoryLoad as f32;
+        }
+        let mut disk = DISK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if disk.0.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(15)) {
+            let mut free_avail = 0u64;
+            let mut total_bytes = 0u64;
+            if GetDiskFreeSpaceExW(w!("C:\\"), Some(&mut free_avail), Some(&mut total_bytes), None).is_ok() && total_bytes > 0 {
+                disk.1 = (free_avail as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
+                disk.2 = (total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
+            }
+            disk.0 = Some(std::time::Instant::now());
+        }
+        m.disk_free_gb = disk.1;
+        m.disk_total_gb = disk.2;
+        m.uptime_s = GetTickCount64() / 1000;
+        m.battery = battery();
+    }
+    m
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtDevice {
+    pub name: String,
+    pub battery: Option<u8>,
+    pub audio: bool,
+}
+
+static BT_DEVICES_CACHE: std::sync::Mutex<(Option<std::time::Instant>, bool, Vec<BtDevice>)> =
+    std::sync::Mutex::new((None, false, Vec::new()));
+
+/// Returns cached connected Bluetooth devices and refreshes asynchronously in the background when stale.
+pub fn bluetooth_devices() -> Vec<BtDevice> {
+    let mut guard = BT_DEVICES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = guard.0.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(12));
+    if stale && !guard.1 {
+        guard.1 = true;
+        std::thread::spawn(|| {
+            let list = query_bluetooth_devices();
+            let mut g = BT_DEVICES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = Some(std::time::Instant::now());
+            g.1 = false;
+            g.2 = list;
+        });
+    }
+    guard.2.clone()
+}
+
+fn query_bluetooth_devices() -> Vec<BtDevice> {
+    let mut out = Vec::new();
+    let Ok(selector) = BluetoothDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected) else {
+        return out;
+    };
+    let Ok(list) = DeviceInformation::FindAllAsyncAqsFilter(&selector).and_then(|op| op.get()) else {
+        return out;
+    };
+    let count = list.Size().unwrap_or(0);
+    for i in 0..count {
+        let Ok(info) = list.GetAt(i) else { continue };
+        let name = info.Name().map(|s| s.to_string()).unwrap_or_default();
+        if name.trim().is_empty() { continue; }
+        let battery = info.Properties().ok()
+            .and_then(|p| p.Lookup(&HSTRING::from("System.Devices.Aep.Bluetooth.Le.Battery")).ok())
+            .and_then(|v| v.cast::<windows::Foundation::IPropertyValue>().ok())
+            .and_then(|pv| pv.GetUInt8().ok().or_else(|| pv.GetInt32().ok().map(|n| n.clamp(0, 100) as u8)));
+        let audio = info.Id().ok()
+            .and_then(|id| BluetoothDevice::FromIdAsync(&id).ok()?.get().ok())
+            .and_then(|d| d.ClassOfDevice().ok()?.MajorClass().ok())
+            .is_some_and(|m| m == BluetoothMajorClass::AudioVideo);
+        if !out.iter().any(|d: &BtDevice| d.name == name) {
+            out.push(BtDevice { name, battery, audio });
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- hooks
@@ -902,6 +1128,7 @@ pub fn copy_text(hwnd: HWND, text: &str) -> bool {
 pub struct Monitor {
     pub device: String,
     pub rect: RECT,
+    pub work_rect: RECT,
     /// Top edge the notch hangs from: below a taskbar docked at the top, else the screen edge.
     pub top: i32,
     pub primary: bool,
@@ -919,6 +1146,7 @@ unsafe extern "system" fn monitor_enum(hmon: HMONITOR, _: HDC, _: *mut RECT, dat
         list.push(Monitor {
             device: String::from_utf16_lossy(&info.szDevice[..len]),
             rect: info.monitorInfo.rcMonitor,
+            work_rect: info.monitorInfo.rcWork,
             top: info.monitorInfo.rcWork.top.max(info.monitorInfo.rcMonitor.top),
             primary: info.monitorInfo.dwFlags & 1 == 1,
             scale: dx as f32 / 96.0,

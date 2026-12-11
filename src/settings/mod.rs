@@ -27,6 +27,7 @@ use crate::update::{self, Status};
 mod controls;
 mod diag;
 pub(crate) mod glass;
+mod page_prefs;
 mod pages;
 mod preview;
 mod search;
@@ -41,10 +42,17 @@ pub const ABOUT_PAGE: usize = 12;
 pub const GLASS_PAGE: usize = 13;
 /// "What's new": reached from About, so it has no sidebar entry of its own.
 pub const CHANGELOG_PAGE: usize = 14;
+/// Per-page layout, data, and text customization for all 12 notch pages.
+pub const CUSTOMIZE_PAGE: usize = 15;
 /// Diagnostics: also reached from About.
-pub const DIAG_PAGE: usize = 15;
+pub const DIAG_PAGE: usize = 16;
+#[cfg(debug_assertions)]
+pub const DEV_PAGE: usize = 17;
 /// The sidebar's order, by page. About is last, pinned to the bottom.
-const NAV: [usize; 9] = [0, 1, 2, 3, 4, 8, SOUNDS_PAGE, CHANGELOG_PAGE, ABOUT_PAGE];
+#[cfg(not(debug_assertions))]
+const NAV: [usize; 10] = [0, 1, CUSTOMIZE_PAGE, 2, 3, 4, 8, SOUNDS_PAGE, CHANGELOG_PAGE, ABOUT_PAGE];
+#[cfg(debug_assertions)]
+const NAV: [usize; 11] = [0, 1, CUSTOMIZE_PAGE, 2, 3, 4, 8, SOUNDS_PAGE, CHANGELOG_PAGE, DEV_PAGE, ABOUT_PAGE];
 /// Longest text the search box takes.
 const MAX_QUERY_CHARS: usize = 40;
 pub const DEVELOPER: &str = "CafeTako";
@@ -80,7 +88,8 @@ struct Category {
     tile: u32,
 }
 
-const CATEGORIES: [Category; 15] = [
+#[cfg(not(debug_assertions))]
+const CATEGORIES: [Category; 16] = [
     Category { name: "General", glyph: icon::SETTINGS, tile: 0x8E8E93 },
     Category { name: "Display", glyph: icon::DISPLAY, tile: 0x5E5CE6 },
     Category { name: "Appearance & Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
@@ -96,6 +105,29 @@ const CATEGORIES: [Category; 15] = [
     Category { name: "About", glyph: icon::INFO, tile: 0x636366 },
     Category { name: "Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
     Category { name: "Updates", glyph: '\u{E777}', tile: 0x0A84FF },
+    Category { name: "Page Layout", glyph: '\u{E8A9}', tile: 0x30D158 },
+];
+
+#[cfg(debug_assertions)]
+const CATEGORIES: [Category; 18] = [
+    Category { name: "General", glyph: icon::SETTINGS, tile: 0x8E8E93 },
+    Category { name: "Display", glyph: icon::DISPLAY, tile: 0x5E5CE6 },
+    Category { name: "Appearance & Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
+    Category { name: "Music & lyrics", glyph: icon::MUSIC, tile: 0xFF375F },
+    Category { name: "Productivity", glyph: icon::CHECK, tile: 0x30B85A },
+    Category { name: "Calendar", glyph: icon::CALENDAR, tile: 0xFF453A },
+    Category { name: "Pomodoro", glyph: icon::TIMER, tile: 0xFF7A1A },
+    Category { name: "Water", glyph: '\u{0}', tile: 0x0A84FF },
+    Category { name: "Shelf & Clipboard", glyph: icon::FOLDER, tile: 0xF5B400 },
+    Category { name: "Clipboard", glyph: icon::CLIPBOARD, tile: 0xBF5AF2 },
+    Category { name: "HUD & popups", glyph: icon::BELL, tile: 0x32ADE6 },
+    Category { name: "HUD & Sounds", glyph: icon::BELL, tile: 0xA78BFA },
+    Category { name: "About", glyph: icon::INFO, tile: 0x636366 },
+    Category { name: "Glass", glyph: icon::COLOR, tile: 0x3BA7FF },
+    Category { name: "Updates", glyph: '\u{E777}', tile: 0x0A84FF },
+    Category { name: "Page Layout", glyph: '\u{E8A9}', tile: 0x30D158 },
+    Category { name: "Diagnostics", glyph: icon::INFO, tile: 0x636366 },
+    Category { name: "Dev", glyph: '\u{EC7A}', tile: 0xFF9F0A },
 ];
 
 /// Where a page sits in the sidebar; merged pages map to their combined tab, and subpages belong to About.
@@ -113,13 +145,25 @@ fn nav_pos(page: usize) -> usize {
 type BoolField = fn(&mut Config) -> &mut bool;
 type IndexField = fn(&mut Config) -> &mut usize;
 type NumField = fn(&mut Config) -> &mut u32;
+type PrefBoolField = fn(&mut crate::page_cfg::PagePrefs) -> &mut bool;
+type PrefIndexField = fn(&mut crate::page_cfg::PagePrefs) -> &mut usize;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Act {
+    OpenCustomize(crate::notch::Page),
+    CustomPageTab(crate::notch::Page),
+    CustomPagePreset(crate::notch::Page, usize),
+    CustomPageReset(crate::notch::Page),
+    CustomPageResetAll,
+    CustomPagePreview(crate::notch::Page),
+    PagePrefToggle(PrefBoolField),
+    PagePrefSeg(PrefIndexField, usize),
+    PagePrefChoice(PrefIndexField, usize),
     Sound(sounds::Action),
     Page(usize),
     /// An outline item under "On this page" that smoothly scrolls to that section.
     Section(usize),
+    OutlineScroll,
     /// An in-page button that switches pages (scrolls with the content, unlike the sidebar).
     Link(usize),
     Close,
@@ -127,11 +171,16 @@ enum Act {
     Toggle(BoolField),
     Seg(IndexField, usize),
     Step(NumField, i32, u32, u32),
+    FreeAnchor(usize),
     Display(Option<usize>),
     DisplayFollow,
     DisplayFollowMouse,
-    /// Show or hide the notch page at this index of `Page::ALL`.
+    /// Show or hide the notch page at this index of `ordered_pages`.
     PageToggle(usize),
+    /// Move the notch page at `index` up (`-1`) or down (`1`) in `page_order`.
+    PageMove(usize, i8),
+    PageGrip(usize),
+    SongIntensity(i8),
     PasteCalendar,
     RefreshCalendar,
     RemoveCalendar,
@@ -142,10 +191,19 @@ enum Act {
     ClearRecent,
     /// A search result: its position in the search index.
     Found(usize),
+    SearchFocus,
     SearchClear,
     DebugUpdates,
     DebugHud,
     DebugNotice,
+    #[cfg(debug_assertions)]
+    DevAlertBattery,
+    #[cfg(debug_assertions)]
+    DevAlertWater,
+    #[cfg(debug_assertions)]
+    DevAlertPomo,
+    #[cfg(debug_assertions)]
+    DevCheer,
     DiagRefresh,
     DiagCopy,
     OpenLog,
@@ -177,14 +235,31 @@ struct ScrollDrag {
     dragging: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PageDrag {
+    from: usize,
+    to: usize,
+    count: usize,
+    card_top: f32,
+    row_h: f32,
+    start_y: f32,
+    cur_y: f32,
+    grab_offset: f32,
+    dragging: bool,
+}
+
 pub struct SettingsWindow {
     hwnd: HWND,
     rt: Option<ID2D1HwndRenderTarget>,
     page: usize,
+    custom_page: crate::notch::Page,
     scroll: Spring,
+    outline_scroll: Spring,
     content_h: f32,
     /// Section headers and their scroll offsets collected while laying out the current page.
     outline: Vec<(String, f32)>,
+    outline_area: Option<(R, R, f32, f32)>,
+    outline_drag: Option<(f32, f32, f32, f32)>,
     hits: Vec<(R, Act)>,
     hover: Option<Act>,
     pressed: Option<Act>,
@@ -194,6 +269,7 @@ pub struct SettingsWindow {
     monitors: Vec<Monitor>,
     /// What is typed in the sidebar's search box; results replace the page while it isn't empty.
     query: String,
+    search_focused: bool,
     /// Troubleshooting details for the Diagnostics page, taken when it opens or is refreshed.
     diag: diag::Diag,
     /// Reset all settings was pressed once and waits for a second press.
@@ -203,6 +279,11 @@ pub struct SettingsWindow {
     drag: Option<(crate::glass::Knob, Config)>,
     /// Left-click drag-to-scroll state for the page content area.
     scroll_drag: Option<ScrollDrag>,
+    /// Drag-to-reorder state for `Pages in the notch`.
+    page_drag: Option<PageDrag>,
+    page_card_geom: Option<(f32, f32, usize)>,
+    page_offsets: HashMap<usize, Spring>,
+    page_lift: Spring,
     /// Roundness step the window corners were last set for.
     corners: usize,
     anim_running: bool,
@@ -224,6 +305,7 @@ pub fn open(page: Option<usize>) {
                 s.query.clear();
                 s.confirm_reset = false;
                 s.scroll.snap(0.0);
+                s.outline_scroll.snap(0.0);
             }
         });
         unsafe {
@@ -244,9 +326,13 @@ pub fn open(page: Option<usize>) {
             hwnd,
             rt: None,
             page,
+            custom_page: crate::notch::Page::Music,
             scroll: Spring::new(0.0, 0.32, 1.0),
+            outline_scroll: Spring::new(0.0, 0.2, 1.0),
             content_h: 0.0,
             outline: Vec::new(),
+            outline_area: None,
+            outline_drag: None,
             hits: Vec::new(),
             hover: None,
             pressed: None,
@@ -255,6 +341,7 @@ pub fn open(page: Option<usize>) {
             side_sel: Spring::new(nav_pos(page) as f32, 0.3, 0.86),
             monitors: sys::monitors(),
             query: String::new(),
+            search_focused: false,
             diag: diag::Diag::default(),
             confirm_reset: false,
             sound: sounds::State::default(),
@@ -263,6 +350,10 @@ pub fn open(page: Option<usize>) {
             mouse_tracked: false,
             drag: None,
             scroll_drag: None,
+            page_drag: None,
+            page_card_geom: None,
+            page_offsets: HashMap::new(),
+            page_lift: Spring::new(0.0, 0.25, 0.85),
             mouse: (-1.0, -1.0),
             last: Instant::now(),
             scale: scale.max(1.0),
@@ -414,6 +505,33 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             let s = app.settings.as_mut()?;
             s.mouse = (x, y);
+            if let Some((start_y, start_scroll, travel_h, max_scroll)) = s.outline_drag {
+                let delta_scroll = if travel_h > 0.5 { ((y - start_y) / travel_h) * max_scroll } else { 0.0 };
+                s.outline_scroll.snap((start_scroll + delta_scroll).clamp(0.0, max_scroll));
+                invalidate(s);
+                return Some(LRESULT(0));
+            }
+            if let Some(d) = s.page_drag.as_mut() {
+                d.cur_y = y;
+                if !d.dragging && (y - d.start_y).abs() > 2.0 {
+                    d.dragging = true;
+                    s.pressed = None;
+                    s.page_lift.set(1.0);
+                }
+                if d.dragging {
+                    let row_top = y - d.grab_offset;
+                    let rel = (row_top - d.card_top + d.row_h * 0.5).max(0.0);
+                    d.to = ((rel / d.row_h).floor() as usize).min(d.count.saturating_sub(1));
+                    let max_scroll = (s.content_h - (H - TITLE_H - 16.0)).max(0.0);
+                    if y < TITLE_H + 34.0 && s.scroll.target > 0.0 {
+                        s.scroll.set((s.scroll.target - 12.0).max(0.0));
+                    } else if y > H - 34.0 && s.scroll.target < max_scroll {
+                        s.scroll.set((s.scroll.target + 12.0).min(max_scroll));
+                    }
+                    invalidate(s);
+                    return Some(LRESULT(0));
+                }
+            }
             if let Some(d) = s.scroll_drag.as_mut() {
                 let dy = y - d.start_y;
                 let now = Instant::now();
@@ -471,6 +589,48 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 drag_slider(app, x);
                 return Some(LRESULT(0));
             }
+            if let Some(Act::OutlineScroll) = hover {
+                let s = app.settings.as_mut()?;
+                if let Some((_, track, thumb_h, max_scroll)) = s.outline_area {
+                    let travel_h = (track.h - thumb_h).max(1.0);
+                    let t = (s.outline_scroll.value / max_scroll).clamp(0.0, 1.0);
+                    let thumb_y = track.y + t * travel_h;
+                    if y < thumb_y || y > thumb_y + thumb_h {
+                        let jumped = (((y - track.y - thumb_h * 0.5) / travel_h) * max_scroll).clamp(0.0, max_scroll);
+                        s.outline_scroll.snap(jumped);
+                    }
+                    s.pressed = s.hover;
+                    s.outline_drag = Some((y, s.outline_scroll.value, travel_h, max_scroll));
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    invalidate(s);
+                    return Some(LRESULT(0));
+                }
+            }
+            if let Some(Act::PageGrip(idx)) = hover {
+                let s = app.settings.as_mut()?;
+                if let Some((card_top, row_h, count)) = s.page_card_geom {
+                    let row_top = card_top + idx as f32 * row_h;
+                    s.pressed = s.hover;
+                    s.page_drag = Some(PageDrag {
+                        from: idx,
+                        to: idx,
+                        count,
+                        card_top,
+                        row_h,
+                        start_y: y,
+                        cur_y: y,
+                        grab_offset: (y - row_top).clamp(0.0, row_h),
+                        dragging: false,
+                    });
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    invalidate(s);
+                    return Some(LRESULT(0));
+                }
+            }
             let s = app.settings.as_mut()?;
             s.pressed = s.hover;
             if x > SIDEBAR && y >= TITLE_H {
@@ -493,12 +653,60 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_CAPTURECHANGED => {
             if let Some(s) = app.settings.as_mut() {
                 s.scroll_drag = None;
+                s.page_drag = None;
+                s.page_lift.set(0.0);
             }
             end_drag(app);
             None
         }
         WM_LBUTTONUP => {
             let (x, y) = pt(lparam);
+            if app.settings.as_mut().and_then(|s| s.outline_drag.take()).is_some() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(s) = app.settings.as_mut() {
+                    s.pressed = None;
+                    invalidate(s);
+                }
+                return Some(LRESULT(0));
+            }
+            if let Some(d) = app.settings.as_mut().and_then(|s| s.page_drag.take()) {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(s) = app.settings.as_mut() {
+                    s.page_lift.set(0.0);
+                    s.pressed = None;
+                }
+                if d.dragging {
+                    if d.from != d.to {
+                        let old_cfg = app.cfg.clone();
+                        let ordered = crate::notch::Notch::ordered_pages(&app.cfg);
+                        if d.from < ordered.len() && d.to < ordered.len() {
+                            let moved_page = ordered[d.from];
+                            let mut keys: Vec<String> = ordered.into_iter().map(|p| p.key().to_string()).collect();
+                            let key = keys.remove(d.from);
+                            keys.insert(d.to, key);
+                            app.cfg.page_order = keys;
+                            config::save_json("config.json", &app.cfg);
+                            crate::notch::config_changed(app, &old_cfg);
+                            // Snap the dropped item's spring to its floating offset so it settles smoothly into place.
+                            if let Some(s) = app.settings.as_mut() {
+                                let floating_y = (d.cur_y - d.grab_offset).clamp(d.card_top - 6.0, d.card_top + (d.count.saturating_sub(1)) as f32 * d.row_h + 6.0);
+                                let target_y = d.card_top + d.to as f32 * d.row_h;
+                                let spring = s.page_offsets.entry(moved_page as usize).or_insert_with(|| Spring::new(0.0, 0.24, 0.84));
+                                spring.snap(floating_y - target_y);
+                                spring.set(0.0);
+                            }
+                        }
+                    }
+                    if let Some(s) = app.settings.as_mut() {
+                        invalidate(s);
+                    }
+                    return Some(LRESULT(0));
+                }
+            }
             if app.settings.as_ref().is_some_and(|s| s.drag.is_some()) {
                 end_drag(app);
                 // The drag is already over, so the capture message this sends finds nothing to do.
@@ -530,14 +738,31 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             invalidate(s);
             if let (Some(a), Some(p)) = (hit, pressed) {
                 if a == p {
+                    if !matches!(a, Act::SearchFocus | Act::SearchClear) {
+                        if let Some(s) = app.settings.as_mut() {
+                            s.search_focused = false;
+                        }
+                    }
                     act(app, a);
                 }
+            } else if let Some(s) = app.settings.as_mut() {
+                s.search_focused = false;
             }
             Some(LRESULT(0))
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
             let s = app.settings.as_mut()?;
+            if s.mouse.0 < SIDEBAR {
+                if let Some((list_r, _, _, max_outline)) = s.outline_area {
+                    if max_outline > 0.5 && s.mouse.1 >= list_r.y - 24.0 && s.mouse.1 <= list_r.bottom() + 8.0 {
+                        let t = (s.outline_scroll.target - delta * 36.0).clamp(0.0, max_outline);
+                        s.outline_scroll.set(t);
+                        invalidate(s);
+                        return Some(LRESULT(0));
+                    }
+                }
+            }
             let max = (s.content_h - (H - TITLE_H - 16.0)).max(0.0);
             let t = (s.scroll.target - delta * 60.0).clamp(0.0, max);
             s.scroll.set(t);
@@ -549,8 +774,9 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             let vk = VIRTUAL_KEY(wparam.0 as u16);
             let s = app.settings.as_mut()?;
             match vk {
-                VK_ESCAPE if !s.query.is_empty() => {
+                VK_ESCAPE if !s.query.is_empty() || s.search_focused => {
                     s.query.clear();
+                    s.search_focused = false;
                     invalidate(s);
                 }
                 VK_ESCAPE => close(app),
@@ -560,6 +786,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     let d = if vk == VK_UP { -1 } else { 1 };
                     s.page = NAV[(nav_pos(s.page) as i32 + d).rem_euclid(n) as usize];
                     s.scroll.snap(0.0);
+                    s.outline_scroll.snap(0.0);
                     invalidate(s);
                 }
                 _ => {}
@@ -581,6 +808,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 }
                 _ => return Some(LRESULT(0)),
             }
+            s.search_focused = true;
             s.scroll.snap(0.0);
             invalidate(s);
             Some(LRESULT(0))
@@ -657,6 +885,7 @@ fn act(app: &mut App, a: Act) {
     }
     match a {
         Act::Sound(action) => { sounds::act(app, action); return; }
+        Act::OutlineScroll => return,
         Act::Section(i) => {
             if let Some(s) = app.settings.as_mut() {
                 if let Some(&(_, offset)) = s.outline.get(i) {
@@ -668,9 +897,9 @@ fn act(app: &mut App, a: Act) {
             return;
         }
         Act::Page(_) | Act::Link(_) | Act::Found(_) => {
-            let p = match a {
-                Act::Page(p) | Act::Link(p) => p,
-                Act::Found(i) => search::INDEX.get(i).map_or(0, |e| e.page),
+            let (p, sub) = match a {
+                Act::Page(p) | Act::Link(p) => (p, None),
+                Act::Found(i) => search::INDEX.get(i).map_or((0, None), |e| (e.page, e.sub_page)),
                 _ => unreachable!(),
             };
             if p != SOUNDS_PAGE {
@@ -679,11 +908,54 @@ fn act(app: &mut App, a: Act) {
             let snapshot = (p == DIAG_PAGE).then(|| diag::snapshot(app));
             if let Some(s) = app.settings.as_mut() {
                 s.page = p;
+                if let Some(cp) = sub {
+                    s.custom_page = cp;
+                }
                 s.query.clear();
                 if let Some(d) = snapshot {
                     s.diag = d;
                 }
                 s.scroll.snap(0.0);
+                s.outline_scroll.snap(0.0);
+                invalidate(s);
+            }
+            return;
+        }
+        Act::OpenCustomize(p) | Act::CustomPageTab(p) => {
+            if let Some(s) = app.settings.as_mut() {
+                s.sound.leave();
+                s.page = CUSTOMIZE_PAGE;
+                s.custom_page = p;
+                s.query.clear();
+                s.scroll.snap(0.0);
+                s.outline_scroll.snap(0.0);
+                invalidate(s);
+            }
+            return;
+        }
+        Act::CustomPagePreview(p) => {
+            crate::notch::debug::preview_page(app, p);
+            return;
+        }
+        Act::CustomPagePreset(p, preset) => {
+            c.pages.apply_preset(p, preset);
+        }
+        Act::CustomPageReset(p) => {
+            c.pages.reset(p);
+        }
+        Act::CustomPageResetAll => {
+            c.pages.reset_all();
+        }
+        Act::PagePrefToggle(f) => {
+            let v = f(&mut c.pages);
+            *v = !*v;
+        }
+        Act::PagePrefSeg(f, i) | Act::PagePrefChoice(f, i) => {
+            *f(&mut c.pages) = i;
+        }
+        Act::SearchFocus => {
+            if let Some(s) = app.settings.as_mut() {
+                s.search_focused = true;
                 invalidate(s);
             }
             return;
@@ -691,7 +963,9 @@ fn act(app: &mut App, a: Act) {
         Act::SearchClear => {
             if let Some(s) = app.settings.as_mut() {
                 s.query.clear();
+                s.search_focused = true;
                 s.scroll.snap(0.0);
+                s.outline_scroll.snap(0.0);
                 invalidate(s);
             }
             return;
@@ -699,6 +973,14 @@ fn act(app: &mut App, a: Act) {
         Act::DebugUpdates => { crate::notch::debug::open_updates(app); return; }
         Act::DebugHud => { crate::notch::debug::volume_hud(app); return; }
         Act::DebugNotice => { crate::notch::debug::notification(app); return; }
+        #[cfg(debug_assertions)]
+        Act::DevAlertBattery => { crate::notch::show_alert(app, crate::notch::AlertKind::LowBattery(15)); return; }
+        #[cfg(debug_assertions)]
+        Act::DevAlertWater => { crate::notch::show_alert(app, crate::notch::AlertKind::Water); return; }
+        #[cfg(debug_assertions)]
+        Act::DevAlertPomo => { crate::notch::show_alert(app, crate::notch::AlertKind::Pomodoro(crate::pomodoro::Phase::Focus)); return; }
+        #[cfg(debug_assertions)]
+        Act::DevCheer => { crate::notch::cheer(app); return; }
         Act::DiagRefresh => {
             let snapshot = diag::snapshot(app);
             if let Some(s) = app.settings.as_mut() {
@@ -728,14 +1010,27 @@ fn act(app: &mut App, a: Act) {
             return;
         }
         Act::Toggle(f) => {
+            let was_free = c.free_move;
             let v = f(&mut c);
             *v = !*v;
+            if !was_free && c.free_move {
+                c.notch_style = 1;
+            }
         }
         // Lyric look rows are also recorded for the Custom lyrics mode; other rows leave it as it was.
-        Act::Seg(f, i) => crate::lyric_style::settings_edit(&mut c, |c| *f(c) = i),
+        Act::Seg(f, i) => {
+            let prev_style = c.notch_style;
+            crate::lyric_style::settings_edit(&mut c, |c| *f(c) = i);
+            if c.notch_style != prev_style && c.notch_style != 1 {
+                c.free_move = false;
+            }
+        }
         Act::Step(f, d, lo, hi) => {
             let v = f(&mut c);
             *v = (*v as i64 + d as i64).clamp(lo as i64, hi as i64) as u32;
+        }
+        Act::FreeAnchor(idx) => {
+            c.set_free_anchor(idx);
         }
         Act::Display(i) => {
             c.display = i.and_then(|i| app.settings.as_ref().and_then(|s| s.monitors.get(i)).map(|m| m.device.clone()));
@@ -751,7 +1046,8 @@ fn act(app: &mut App, a: Act) {
             c.display_follow = false;
         }
         Act::PageToggle(i) => {
-            let key = crate::notch::Page::ALL[i % crate::notch::Page::ALL.len()].key().to_string();
+            let ordered = crate::notch::Notch::ordered_pages(&c);
+            let key = ordered[i % ordered.len()].key().to_string();
             if c.page_shown(&key) {
                 c.hidden_pages.push(key);
                 // At least one page stays in the notch.
@@ -761,6 +1057,18 @@ fn act(app: &mut App, a: Act) {
             } else {
                 c.hidden_pages.retain(|k| *k != key);
             }
+        }
+        Act::PageMove(i, delta) => {
+            let mut keys: Vec<String> = crate::notch::Notch::ordered_pages(&c).into_iter().map(|p| p.key().to_string()).collect();
+            let j = (i as isize + delta as isize).clamp(0, keys.len() as isize - 1) as usize;
+            if i < keys.len() && j != i {
+                keys.swap(i, j);
+                c.page_order = keys;
+            }
+        }
+        Act::PageGrip(_) => return,
+        Act::SongIntensity(d) => {
+            c.liquid.song_gradient_intensity = (c.liquid.song_gradient_intensity + d as f32 * 0.2).clamp(0.2, 2.0);
         }
         Act::PasteCalendar => match crate::notch::clipboard_text().as_deref().and_then(crate::feed::normalize) {
             Some(url) => {
@@ -950,7 +1258,7 @@ fn paint_window(app: &mut App, s: &mut SettingsWindow) -> Result<()> {
     }
     let round = app.cfg.roundness();
     s.side_sel.set(nav_pos(s.page) as f32);
-    let mut moving = s.scroll.step(dt) | s.side_sel.step(dt);
+    let mut moving = s.scroll.step(dt) | s.outline_scroll.step(dt) | s.side_sel.step(dt) | s.page_lift.step(dt);
     unsafe { rt.BeginDraw() };
     {
         let target: ID2D1RenderTarget = rt.cast()?;
@@ -963,7 +1271,7 @@ fn paint_window(app: &mut App, s: &mut SettingsWindow) -> Result<()> {
         ui.page(app);
         moving |= ui.moving;
         draw_scrollbar(&cv, s);
-        draw_sidebar(&cv, s, round, accent);
+        draw_sidebar(&mut cv, s, round, accent);
         draw_title_buttons(&cv, s);
     }
     let end = unsafe { rt.EndDraw(None, None) };
@@ -1008,13 +1316,13 @@ fn draw_scrollbar(cv: &Canvas, s: &SettingsWindow) {
     cv.fill_rrect(R::new(track.x, thumb_y, track.w, thumb_h), 2.0, C::WHITE.a(0.18));
 }
 
-fn draw_sidebar(cv: &Canvas, s: &mut SettingsWindow, round: f32, accent: C) {
+fn draw_sidebar(cv: &mut Canvas, s: &mut SettingsWindow, round: f32, accent: C) {
     cv.fill_rect(R::new(0.0, 0.0, SIDEBAR, H), SIDE);
     cv.line(SIDEBAR, 0.0, SIDEBAR, H, LINE, 1.0);
     // Brand
     crate::tray::draw_mark_at(cv, 22.0, 14.0, 28.0);
     cv.display("SuiNotch", R::new(56.0, 12.0, 140.0, 30.0), 15.0, 700, C::WHITE, Align::Left);
-    draw_search_box(cv, s, round);
+    draw_search_box(cv, s, round, accent);
     let item_h = 32.0;
     let top = 92.0;
     let last = NAV.len() - 1;
@@ -1045,6 +1353,7 @@ fn draw_sidebar(cv: &Canvas, s: &mut SettingsWindow, round: f32, accent: C) {
     }
 
     // "On this page" outline below the main tabs, above About.
+    s.outline_area = None;
     if s.query.is_empty() && !s.outline.is_empty() {
         let div_y = top + (last as f32) * item_h + 10.0;
         cv.line(18.0, div_y, SIDEBAR - 18.0, div_y, LINE, 1.0);
@@ -1058,15 +1367,29 @@ fn draw_sidebar(cv: &Canvas, s: &mut SettingsWindow, round: f32, accent: C) {
             s.outline.iter().rposition(|(_, off)| *off <= scroll + 56.0).unwrap_or(0)
         };
 
-        let mut oy = div_y + 32.0;
+        let view_top = div_y + 32.0;
+        let view_h = (about_y - 12.0 - view_top).max(0.0);
         let row_h = 24.0;
-        let max_y = about_y - 12.0;
+        let row_step = row_h + 1.0;
+        let total_h = s.outline.len() as f32 * row_step;
+        let max_outline = (total_h - view_h).max(0.0);
+        if s.outline_scroll.target > max_outline {
+            s.outline_scroll.snap(max_outline);
+        }
+        let list_r = R::new(10.0, view_top, SIDEBAR - 22.0, view_h);
+        cv.push_clip_rect(list_r);
+        let outline_off = s.outline_scroll.value.clamp(0.0, max_outline);
         for i in 0..s.outline.len() {
-            if oy + row_h > max_y {
-                break;
+            let oy = view_top + i as f32 * row_step - outline_off;
+            if oy + row_h < view_top || oy > view_top + view_h {
+                continue;
             }
-            let r = R::new(14.0, oy, SIDEBAR - 28.0, row_h);
-            s.hits.push((r, Act::Section(i)));
+            let r = R::new(14.0, oy, SIDEBAR - 30.0, row_h);
+            let hit_top = r.y.max(list_r.y);
+            let hit_bot = r.bottom().min(list_r.bottom());
+            if hit_bot > hit_top {
+                s.hits.push((R::new(r.x, hit_top, r.w, hit_bot - hit_top), Act::Section(i)));
+            }
             let is_active = i == active;
             if is_active {
                 cv.fill_rrect(r, 7.0 * round, C::WHITE.a(0.06));
@@ -1076,25 +1399,57 @@ fn draw_sidebar(cv: &Canvas, s: &mut SettingsWindow, round: f32, accent: C) {
             }
             let title = &s.outline[i].0;
             cv.text(title, R::new(r.x + 16.0, r.y, r.w - 22.0, r.h), 12.0, if is_active { 600 } else { 500 }, if is_active { C::WHITE } else { DIM }, Align::Left);
-            oy += row_h + 1.0;
+        }
+        cv.pop();
+
+        if max_outline > 0.5 && view_h > 16.0 {
+            let track = R::new(SIDEBAR - 10.0, view_top + 2.0, 4.0, (view_h - 4.0).max(12.0));
+            let thumb_h = ((view_h / total_h) * track.h).clamp(18.0, track.h);
+            let t = (outline_off / max_outline).clamp(0.0, 1.0);
+            let thumb_y = track.y + t * (track.h - thumb_h);
+            let hit_track = R::new(SIDEBAR - 14.0, view_top, 12.0, view_h);
+            s.hits.push((hit_track, Act::OutlineScroll));
+            s.outline_area = Some((list_r, track, thumb_h, max_outline));
+            let hot = hovered(s, Act::OutlineScroll) || s.outline_drag.is_some();
+            if hot {
+                cv.fill_rrect(track, 2.0, C::WHITE.a(0.07));
+            }
+            cv.fill_rrect(R::new(track.x, thumb_y, track.w, thumb_h), 2.0, C::WHITE.a(if hot { 0.42 } else { 0.22 }));
         }
     }
     cv.line(18.0, about_y - 10.0, SIDEBAR - 18.0, about_y - 10.0, LINE, 1.0);
 }
 
 /// The search field under the brand: type anywhere in the window to fill it.
-fn draw_search_box(cv: &Canvas, s: &mut SettingsWindow, round: f32) {
+fn draw_search_box(cv: &Canvas, s: &mut SettingsWindow, round: f32, accent: C) {
     let r = R::new(12.0, 50.0, SIDEBAR - 24.0, 30.0);
-    cv.fill_rrect(r, 9.0 * round, C::WHITE.a(0.07));
-    cv.glyph('\u{E721}', r.x + 16.0, r.cy(), 11.0, DIM);
+    s.hits.push((r, Act::SearchFocus));
+    let active = s.search_focused || !s.query.is_empty();
+    let bg = if active {
+        C::WHITE.a(0.11)
+    } else if hovered(s, Act::SearchFocus) {
+        C::WHITE.a(0.09)
+    } else {
+        C::WHITE.a(0.07)
+    };
+    cv.fill_rrect(r, 9.0 * round, bg);
+    if active {
+        cv.stroke_rrect(r.inset(0.5, 0.5), 9.0 * round, accent.a(if s.search_focused { 0.85 } else { 0.55 }), 1.4);
+    }
+    cv.glyph('\u{E721}', r.x + 16.0, r.cy(), 11.0, if active { accent } else { DIM });
     if s.query.is_empty() {
         cv.text("Search settings", R::new(r.x + 30.0, r.y, r.w - 40.0, r.h), 12.5, 500, C::WHITE.a(0.4), Align::Left);
-        return;
+    } else {
+        cv.text(&s.query, R::new(r.x + 30.0, r.y, r.w - 60.0, r.h), 12.5, 500, C::WHITE, Align::Left);
+        let clear = R::centered(r.right() - 16.0, r.cy(), 24.0, 24.0);
+        s.hits.push((clear, Act::SearchClear));
+        cv.glyph(icon::CLOSE, clear.cx(), clear.cy(), 8.0, if hovered(s, Act::SearchClear) { C::WHITE } else { DIM });
     }
-    cv.text(&s.query, R::new(r.x + 30.0, r.y, r.w - 60.0, r.h), 12.5, 500, C::WHITE, Align::Left);
-    let clear = R::centered(r.right() - 16.0, r.cy(), 24.0, 24.0);
-    s.hits.push((clear, Act::SearchClear));
-    cv.glyph(icon::CLOSE, clear.cx(), clear.cy(), 8.0, if hovered(s, Act::SearchClear) { C::WHITE } else { DIM });
+    if s.search_focused {
+        let tw = if s.query.is_empty() { 0.0 } else { cv.gfx.text_width(&s.query, 12.5, 500).min(r.w - 60.0) };
+        let cx = r.x + 31.0 + tw;
+        cv.line(cx, r.y + 7.0, cx, r.bottom() - 7.0, accent, 1.5);
+    }
 }
 
 fn draw_title_buttons(cv: &Canvas, s: &mut SettingsWindow) {

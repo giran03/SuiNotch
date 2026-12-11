@@ -16,6 +16,11 @@ pub const FAINT: C = C(1.0, 1.0, 1.0, 0.1);
 pub const SUBTLE: C = C(1.0, 1.0, 1.0, 0.18);
 
 pub fn accent(app: &App) -> C {
+    if app.cfg.liquid.gradient_from_music && app.cfg.music_shown() && app.media.is_some() {
+        if let Some(art) = app.art_color {
+            return art;
+        }
+    }
     C::hex(app.cfg.accent_rgb())
 }
 
@@ -110,9 +115,28 @@ pub fn pill_button(cv: &Canvas, app: &mut App, r: R, label: &str, h: Hit, primar
     } else {
         base
     };
-    cv.fill_rrect(r, r.h / 2.0, fill);
-    let fg = if primary { readable_on(base) } else { C::WHITE };
+    cv.fill_rrect(r, r.h / 2.0, if primary { solid_fill(fill) } else { fill });
+    let fg = if primary { readable_on(fill) } else { C::WHITE };
     cv.text(label, r, 12.5, 600, fg, Align::Center);
+}
+
+/// Prevents `Canvas::ink` from remapping an explicit button fill (e.g. pure white) to dark ink.
+pub fn solid_fill(c: C) -> C {
+    C(c.0.min(0.998), c.1.min(0.998), c.2.min(0.998), c.3)
+}
+
+/// Keeps a tinted icon or text colour readable on both dark and light glass.
+pub fn readable_tint(cv: &Canvas, c: C) -> C {
+    let lum = 0.299 * c.0 + 0.587 * c.1 + 0.114 * c.2;
+    if let Some(ink) = cv.ink {
+        let ink_lum = 0.299 * ink.0 + 0.587 * ink.1 + 0.114 * ink.2;
+        if ink_lum < 0.4 && lum > 0.52 {
+            return c.mix(ink, 0.45);
+        }
+    } else if lum < 0.28 {
+        return c.mix(C::WHITE, 0.4);
+    }
+    c
 }
 
 pub fn readable_on(bg: C) -> C {
@@ -149,12 +173,17 @@ pub fn draw_notch(cv: &mut Canvas, app: &mut App) {
     let open = app.notch.open.value.clamp(0.0, 1.0);
     let radius = app.notch.radius.value;
     let raised = app.notch.alert.is_some() || app.notch.hud.is_some();
-    let style = app.cfg.style();
+    let side = notch::side_anchor(app);
+    let style = if side == notch::SideEdge::None && app.notch.pos_y.value > 0.05 && app.cfg.style() == crate::config::NotchStyle::Docked {
+        crate::config::NotchStyle::Floating
+    } else {
+        app.cfg.style()
+    };
     // How visible the drop shadow is: it belongs to the open notch and to popups.
     let lifted = if !app.cfg.shadow { 0.0 } else if raised { 0.7 } else if open > 0.02 { open } else { 0.0 };
     let glass_drawn = prepare_glass(cv, app, body, radius, lifted);
     // A floating notch gets its shadow all round; the others hide its top edge off screen.
-    let shadow_top = if style == crate::config::NotchStyle::Floating { -2.0 } else { -20.0 };
+    let shadow_top = if style == crate::config::NotchStyle::Floating || app.notch.pos_y.value > 0.05 { -2.0 } else { -20.0 };
     if !glass_drawn && lifted > 0.0 {
         let own = crate::glass::resolve(&app.cfg.liquid, true, accent(app)).shadow;
         let strength = own / crate::glass::optics(crate::glass::Style::LiquidGlass, true).shadow;
@@ -163,13 +192,13 @@ pub fn draw_notch(cv: &mut Canvas, app: &mut App) {
             cv.fill_rrect(R::new(body.x - g * 0.5, shadow_top, body.w + g, body.h - shadow_top + g * 0.9), radius + g, C::BLACK.a(lifted * 0.045 * strength));
         }
     }
-    if app.notch.gap.value > 0.5 {
+    if app.notch.gap.value > 0.5 && !app.cfg.free_move && app.notch.pos_y.value <= 0.05 {
         // Nearly invisible, but not fully transparent: it keeps the screen edge above a floating
         // notch hoverable.
         let gap = app.notch.gap.value;
         cv.fill_rect(R::new(body.x - notch::FLARE, -gap, body.w + 2.0 * notch::FLARE, gap + 1.0), C::BLACK.a(0.006));
     }
-    let Some(path) = notch::outline(cv, body, radius, style) else { return };
+    let Some(path) = notch::outline(cv, body, radius, style, side) else { return };
     if !glass_drawn {
         cv.fill_path(&path, surface(app));
         // Solid styles keep a fine edge, except where a docked notch's shoulders meet the screen.
@@ -184,7 +213,7 @@ pub fn draw_notch(cv: &mut Canvas, app: &mut App) {
         let (x, y) = app.notch.mouse;
         cv.fill_path_glow(&path, x, y, 1.3 * body.h.min(90.0), accent(app).a(0.24));
     }
-    let music_visible = open < 0.5 || app.notch.shown_page() == Page::Music;
+    let music_visible = app.cfg.music_shown() && (open < 0.5 || app.notch.shown_page() == Page::Music);
     if app.cfg.artwork_glow && app.media.is_some() && !raised && music_visible {
         if let Some(col) = app.art_color {
             // A soft halo centred behind the cover, closed or open.
@@ -228,12 +257,33 @@ pub fn draw_notch(cv: &mut Canvas, app: &mut App) {
     if let Some((text, since)) = app.notch.notice.as_ref() {
         let a = (1.0 - (since.elapsed().as_secs_f32() - 1.1).max(0.0) / 0.4).clamp(0.0, 1.0);
         let (w, h) = notice_size(app).unwrap();
-        let r = R::new(body.cx() - w / 2.0, body.bottom() + 8.0, w, h);
+        let nx = outside_x(app, body, w);
+        let ny = if outside_above(app) { body.y - 8.0 - h } else { body.bottom() + 8.0 };
+        let r = R::new(nx, ny, w, h);
         cv.fill_rrect(r, 12.0, accent(app).a(a));
         cv.text(text, r, 12.0, 600, readable_on(accent(app)).a(a), Align::Center);
     } else {
         draw_pill(cv, app, body);
     }
+}
+
+pub(crate) fn outside_above(app: &App) -> bool {
+    app.cfg.is_positioned() && app.notch.pos_y.value > 0.78
+}
+
+fn outside_x(app: &App, body: R, w: f32) -> f32 {
+    let centered = body.cx() - w / 2.0;
+    if !app.cfg.is_positioned() {
+        return centered;
+    }
+    let n = &app.notch;
+    let scale = n.scale.max(0.5);
+    let margin = if app.cfg.style() == crate::config::NotchStyle::Floating { app.cfg.gap_px() } else { 0.0 };
+    let avail = notch::avail_work_rect(&n.monitor, margin, scale);
+    let (bx, _) = notch::body_origin_px(app);
+    let min_x = body.x - (bx - avail.left) as f32 / scale;
+    let max_x = body.x + (avail.right - bx) as f32 / scale;
+    centered.clamp(min_x, (max_x - w).max(min_x))
 }
 
 /// The outside notice must fit the layered window even with lyrics Off or inside-only.
@@ -266,6 +316,10 @@ fn draw_tooltip(cv: &mut Canvas, app: &App, body: R) {
 // ------------------------------------------------------------------ closed states
 
 fn draw_closed(cv: &mut Canvas, app: &mut App, body: R) {
+    if notch::side_edge(app) != notch::SideEdge::None && body.h > 70.0 && body.w <= 72.0 {
+        draw_closed_side(cv, app, body);
+        return;
+    }
     let cy = body.h / 2.0;
     let accent = accent(app);
     app.notch.marquee = false;
@@ -274,60 +328,177 @@ fn draw_closed(cv: &mut Canvas, app: &mut App, body: R) {
         app.notch.mascot.draw(cv, body.cx(), cy - 1.0, 19.0, body_color);
         return;
     }
-    if let Some(playing) = app.media.as_ref().map(|m| m.info.playing) {
-        let art = R::new(body.x + 12.0, cy - 10.0, 20.0, 20.0);
-        pages::draw_art(cv, app, art, 5.0);
-        let color = app.art_color.unwrap_or(accent);
-        let ex = body.right() - 30.0;
-        if playing && app.cfg.equalizer {
-            let t = app.notch.eq_phase;
-            for i in 0..4 {
-                let f = [5.3f32, 7.1, 4.4, 6.2][i];
-                let h = 4.0 + 10.0 * (0.5 + 0.5 * (t * f + i as f32 * 1.7).sin()).powf(1.4);
-                let x = ex + i as f32 * 4.6;
-                cv.fill_rrect(R::new(x, cy - h / 2.0, 2.6, h), 1.3, color);
+    match notch::closed_mode(app) {
+        notch::ClosedMode::Music => {
+            if let Some(playing) = app.media.as_ref().map(|m| m.info.playing) {
+                let art = R::new(body.x + 12.0, cy - 10.0, 20.0, 20.0);
+                pages::draw_art(cv, app, art, 5.0);
+                let color = app.art_color.unwrap_or(accent);
+                let ex = body.right() - 30.0;
+                if playing && app.cfg.equalizer {
+                    let t = app.notch.eq_phase;
+                    match app.cfg.visualizer_mode {
+                        1 => {
+                            // Mirror wave
+                            for i in 0..4 {
+                                let f = [4.6f32, 6.8, 6.8, 4.6][i];
+                                let h = 4.0 + 10.0 * (0.5 + 0.5 * (t * f + (i as f32 - 1.5).abs() * 1.4).sin()).powf(1.3);
+                                let x = ex + i as f32 * 4.6;
+                                cv.fill_rrect(R::new(x, cy - h / 2.0, 2.6, h), 1.3, color);
+                            }
+                        }
+                        2 => {
+                            // Pulse dots
+                            for i in 0..4 {
+                                let f = [4.0f32, 5.6, 4.8, 6.4][i];
+                                let r = 1.4 + 1.5 * (0.5 + 0.5 * (t * f + i as f32 * 1.3).sin());
+                                cv.fill_circle(ex + 1.3 + i as f32 * 4.8, cy, r, color);
+                            }
+                        }
+                        _ => {
+                            // Classic bars
+                            for i in 0..4 {
+                                let f = [5.3f32, 7.1, 4.4, 6.2][i];
+                                let h = 4.0 + 10.0 * (0.5 + 0.5 * (t * f + i as f32 * 1.7).sin()).powf(1.4);
+                                let x = ex + i as f32 * 4.6;
+                                cv.fill_rrect(R::new(x, cy - h / 2.0, 2.6, h), 1.3, color);
+                            }
+                        }
+                    }
+                } else {
+                    cv.glyph(if playing { icon::PLAY } else { icon::PAUSE }, ex + 7.0, cy, 10.0, DIM);
+                }
+                let title = app.media.as_ref().map(|m| m.info.title.clone()).unwrap_or_default();
+                if !playing || app.notch.title_shown != title {
+                    app.notch.title_shown = title;
+                    app.notch.title_since = std::time::Instant::now();
+                }
+                let track = R::new(art.right() + 10.0, 0.0, ex - 12.0 - (art.right() + 10.0), body.h);
+                app.notch.marquee = closed_track(cv, app, track);
+                return;
             }
-        } else {
-            cv.glyph(if playing { icon::PLAY } else { icon::PAUSE }, ex + 7.0, cy, 10.0, DIM);
         }
-        // A title goes round from its start whenever it changes or the music starts again.
-        let title = app.media.as_ref().map(|m| m.info.title.clone()).unwrap_or_default();
-        if !playing || app.notch.title_shown != title {
-            app.notch.title_shown = title;
-            app.notch.title_since = std::time::Instant::now();
+        notch::ClosedMode::Focus => {
+            if app.pomo.is_running() {
+                let d = app.durations();
+                let left = app.pomo.remaining(app.now_ms());
+                let frac = 1.0 - left as f32 / app.pomo.length(&d).max(1) as f32;
+                if notch::sui_napping(app) {
+                    let body_color = C::hex(0xEAF6FF).mix(accent, 0.25);
+                    app.notch.mascot.draw_dozing(cv, app.started.elapsed().as_secs_f32(), body.x + 24.0, cy - 1.0, 16.0, body_color);
+                    cv.text(&fmt_ms(left + 999), R::new(body.right() - 80.0, 0.0, 64.0, body.h), 13.0, 650, C::WHITE, Align::Right);
+                } else {
+                    closed_clock(cv, body, cy, Some(frac), phase_color(app, app.pomo.phase), &fmt_ms(left + 999));
+                }
+                return;
+            }
+            if app.timer.is_running() {
+                let left = app.timer.remaining(app.now_ms());
+                let frac = 1.0 - left as f32 / app.timer.length_ms.max(1) as f32;
+                closed_clock(cv, body, cy, Some(frac), accent, &fmt_ms(left + 999));
+                return;
+            }
+            if app.stopwatch.is_running() {
+                let ms = app.stopwatch.elapsed(app.now_ms());
+                closed_clock(cv, body, cy, None, accent, &fmt_ms(ms));
+                return;
+            }
         }
-        let track = R::new(art.right() + 10.0, 0.0, ex - 12.0 - (art.right() + 10.0), body.h);
-        app.notch.marquee = closed_track(cv, app, track);
-        return;
-    }
-    if app.pomo.is_running() {
-        let d = app.durations();
-        let left = app.pomo.remaining(app.now_ms());
-        let frac = 1.0 - left as f32 / app.pomo.length(&d).max(1) as f32;
-        if notch::sui_napping(app) {
-            // Sui naps through the long break beside the countdown.
-            let body_color = C::hex(0xEAF6FF).mix(accent, 0.25);
-            app.notch.mascot.draw_dozing(cv, app.started.elapsed().as_secs_f32(), body.x + 24.0, cy - 1.0, 16.0, body_color);
-            cv.text(&fmt_ms(left + 999), R::new(body.right() - 80.0, 0.0, 64.0, body.h), 13.0, 650, C::WHITE, Align::Right);
-        } else {
-            closed_clock(cv, body, cy, Some(frac), phase_color(app, app.pomo.phase), &fmt_ms(left + 999));
+        notch::ClosedMode::Event(title, mins) => {
+            cv.glyph(icon::CALENDAR, body.x + 22.0, cy, 12.0, accent);
+            let badge = format!("in {mins}m");
+            cv.text(&badge, R::new(body.right() - 68.0, 0.0, 54.0, body.h), 11.5, 700, accent, Align::Right);
+            cv.text(&title, R::new(body.x + 36.0, 0.0, body.w - 108.0, body.h), 12.0, 600, C::WHITE, Align::Left);
+            return;
         }
-        return;
-    }
-    if app.timer.is_running() {
-        let left = app.timer.remaining(app.now_ms());
-        let frac = 1.0 - left as f32 / app.timer.length_ms.max(1) as f32;
-        closed_clock(cv, body, cy, Some(frac), accent, &fmt_ms(left + 999));
-        return;
-    }
-    if app.stopwatch.is_running() {
-        let ms = app.stopwatch.elapsed(app.now_ms());
-        closed_clock(cv, body, cy, None, accent, &fmt_ms(ms));
-        return;
+        notch::ClosedMode::Clock => {}
     }
     let now = chrono::Local::now();
     let time = crate::sys::format_time(&now, app.cfg.clock_format);
     cv.display(&time, R::new(body.x, 0.0, body.w, body.h), 13.5, 650, C::WHITE, Align::Center);
+}
+
+fn draw_closed_side(cv: &mut Canvas, app: &mut App, body: R) {
+    let accent = accent(app);
+    app.notch.marquee = false;
+    if notch::mascot_visible(app) || notch::sui_reacting(app) {
+        let body_color = C::hex(0xEAF6FF).mix(accent, 0.25);
+        app.notch.mascot.draw(cv, body.cx(), body.cy(), 20.0, body_color);
+        return;
+    }
+    match notch::closed_mode(app) {
+        notch::ClosedMode::Music => {
+            if let Some(m) = app.media.as_ref() {
+                let playing = m.info.playing;
+                let frac = if m.info.duration_ms > 0 {
+                    (m.position_ms() as f32 / m.info.duration_ms as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let color = app.art_color.unwrap_or(accent);
+                let art = R::centered(body.cx(), body.y + 30.0, 32.0, 32.0);
+                pages::draw_art(cv, app, art, 9.0);
+                let pb = R::centered(body.cx(), body.y + 62.0, 28.0, 3.0);
+                bar(cv, pb, frac, color);
+                let ey = body.bottom() - 34.0;
+                if playing && app.cfg.equalizer {
+                    let t = app.notch.eq_phase;
+                    let ex = body.cx() - 8.5;
+                    for i in 0..4 {
+                        let f = [5.3f32, 7.1, 4.4, 6.2][i];
+                        let h = 4.0 + 12.0 * (0.5 + 0.5 * (t * f + i as f32 * 1.6).sin()).powf(1.4);
+                        cv.fill_rrect(R::new(ex + i as f32 * 4.8, ey - h / 2.0, 2.8, h), 1.4, color);
+                    }
+                } else {
+                    cv.glyph(if playing { icon::PLAY } else { icon::PAUSE }, body.cx(), ey, 12.0, DIM);
+                }
+                return;
+            }
+        }
+        notch::ClosedMode::Focus => {
+            if app.pomo.is_running() {
+                let d = app.durations();
+                let left = app.pomo.remaining(app.now_ms());
+                let frac = 1.0 - left as f32 / app.pomo.length(&d).max(1) as f32;
+                let col = phase_color(app, app.pomo.phase);
+                cv.stroke_circle(body.cx(), body.y + 36.0, 13.0, C::WHITE.a(0.16), 2.6);
+                cv.arc(body.cx(), body.y + 36.0, 13.0, 0.0, frac * std::f32::consts::TAU, col, 2.6);
+                cv.glyph(icon::TIMER, body.cx(), body.y + 36.0, 10.0, col);
+                cv.text(&fmt_ms(left + 999), R::new(body.x + 2.0, body.bottom() - 50.0, body.w - 4.0, 20.0), 11.5, 650, C::WHITE, Align::Center);
+                return;
+            }
+            if app.timer.is_running() {
+                let left = app.timer.remaining(app.now_ms());
+                let frac = 1.0 - left as f32 / app.timer.length_ms.max(1) as f32;
+                cv.stroke_circle(body.cx(), body.y + 36.0, 13.0, C::WHITE.a(0.16), 2.6);
+                cv.arc(body.cx(), body.y + 36.0, 13.0, 0.0, frac * std::f32::consts::TAU, accent, 2.6);
+                cv.glyph(icon::TIMER, body.cx(), body.y + 36.0, 10.0, accent);
+                cv.text(&fmt_ms(left + 999), R::new(body.x + 2.0, body.bottom() - 50.0, body.w - 4.0, 20.0), 11.5, 650, C::WHITE, Align::Center);
+                return;
+            }
+            let ms = app.stopwatch.elapsed(app.now_ms());
+            cv.stroke_circle(body.cx(), body.y + 36.0, 13.0, C::WHITE.a(0.16), 2.6);
+            cv.glyph(icon::TIMER, body.cx(), body.y + 36.0, 10.0, accent);
+            cv.text(&fmt_ms(ms), R::new(body.x + 2.0, body.bottom() - 50.0, body.w - 4.0, 20.0), 11.5, 650, C::WHITE, Align::Center);
+            return;
+        }
+        notch::ClosedMode::Event(_, mins) => {
+            cv.fill_circle(body.cx(), body.y + 34.0, 13.0, accent.a(0.2));
+            cv.glyph(icon::CALENDAR, body.cx(), body.y + 34.0, 11.0, accent);
+            let when = if mins == 0 { "Now".to_string() } else { format!("{mins}m") };
+            cv.text(&when, R::new(body.x + 2.0, body.y + 62.0, body.w - 4.0, 20.0), 12.5, 700, accent, Align::Center);
+            cv.text("EVENT", R::new(body.x + 2.0, body.bottom() - 36.0, body.w - 4.0, 16.0), 9.0, 650, DIM, Align::Center);
+            return;
+        }
+        notch::ClosedMode::Clock => {}
+    }
+    let now = chrono::Local::now();
+    let hour = if app.cfg.clock_format == 2 { now.format("%H").to_string() } else { now.format("%I").to_string() };
+    let min = now.format("%M").to_string();
+    let sub = if app.cfg.clock_format == 2 { now.format("%a").to_string() } else { now.format("%p").to_string() };
+    cv.display(&hour, R::new(body.x + 2.0, body.y + 22.0, body.w - 4.0, 24.0), 18.0, 700, C::WHITE, Align::Center);
+    cv.display(&min, R::new(body.x + 2.0, body.y + 50.0, body.w - 4.0, 24.0), 18.0, 700, accent, Align::Center);
+    cv.text(&sub, R::new(body.x + 2.0, body.bottom() - 34.0, body.w - 4.0, 16.0), 10.5, 650, DIM, Align::Center);
 }
 
 /// The song title in the closed notch, then the artist in the space that's left. With the In the notch
@@ -427,6 +598,10 @@ pub fn phase_color(app: &App, phase: Phase) -> C {
 // ------------------------------------------------------------------ HUD
 
 fn draw_hud(cv: &mut Canvas, app: &mut App, body: R, hud: &Hud) {
+    if notch::side_anchor(app) != notch::SideEdge::None && body.h >= 84.0 {
+        draw_hud_vertical(cv, app, body, hud);
+        return;
+    }
     let wide = app.cfg.hud_style == 1;
     let cy = body.h / 2.0;
     let ix = body.x + if wide { 26.0 } else { 22.0 };
@@ -497,6 +672,70 @@ fn draw_hud(cv: &mut Canvas, app: &mut App, body: R, hud: &Hud) {
     }
 }
 
+fn vbar(cv: &Canvas, r: R, frac: f32, fg: C) {
+    cv.fill_rrect(r, r.w / 2.0, C::WHITE.a(0.16));
+    let frac = frac.clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let h = (r.h * frac).max(r.w);
+        cv.fill_rrect(R::new(r.x, r.bottom() - h, r.w, h), r.w / 2.0, fg);
+    }
+}
+
+fn draw_hud_vertical(cv: &mut Canvas, app: &App, body: R, hud: &Hud) {
+    let accent = accent(app);
+    let cx = body.cx();
+    match hud {
+        Hud::Volume { level, muted } => {
+            let pct = if *muted { "Mute".to_string() } else { format!("{}", (level * 100.0).round() as u32) };
+            cv.text(&pct, R::new(body.x + 2.0, body.y + 14.0, body.w - 4.0, 18.0), 12.0, 650, if *muted { DIM } else { C::WHITE }, Align::Center);
+            let bar_r = R::centered(cx, body.cy() - 1.0, 6.0, (body.h - 86.0).max(40.0));
+            vbar(cv, bar_r, if *muted { 0.0 } else { *level }, if *muted { DIM } else { C::WHITE });
+            let g = if *muted || *level <= 0.001 { icon::MUTE } else { icon::VOLUME };
+            cv.glyph(g, cx, body.bottom() - 24.0, 14.0, C::WHITE);
+        }
+        Hud::Brightness(v) => {
+            cv.text(&format!("{v}"), R::new(body.x + 2.0, body.y + 14.0, body.w - 4.0, 18.0), 12.0, 650, C::WHITE, Align::Center);
+            let bar_r = R::centered(cx, body.cy() - 1.0, 6.0, (body.h - 86.0).max(40.0));
+            vbar(cv, bar_r, *v as f32 / 100.0, C::hex(0xFFD54A));
+            cv.glyph(icon::BRIGHTNESS, cx, body.bottom() - 24.0, 14.0, C::WHITE);
+        }
+        Hud::Battery { percent, charging } => {
+            let col = if *charging { C::hex(0x34C759) } else if *percent <= 20 { C::hex(0xFF6B5A) } else { accent };
+            cv.text(&format!("{percent}%"), R::new(body.x + 2.0, body.y + 14.0, body.w - 4.0, 18.0), 12.0, 650, col, Align::Center);
+            let bar_r = R::centered(cx, body.cy() - 1.0, 6.0, (body.h - 86.0).max(40.0));
+            vbar(cv, bar_r, *percent as f32 / 100.0, col);
+            battery_icon(cv, cx, body.bottom() - 24.0, *percent, *charging, accent);
+        }
+        Hud::Caps(on) => {
+            cv.glyph(icon::UP, cx, body.y + 26.0, 14.0, if *on { accent } else { DIM });
+            cv.text("CAPS", R::new(body.x + 2.0, body.cy() - 8.0, body.w - 4.0, 16.0), 10.5, 650, DIM, Align::Center);
+            cv.text(if *on { "ON" } else { "OFF" }, R::new(body.x + 2.0, body.bottom() - 34.0, body.w - 4.0, 18.0), 12.0, 700, if *on { accent } else { DIM }, Align::Center);
+        }
+        Hud::Language { short, .. } => {
+            cv.glyph(icon::KEYBOARD, cx, body.y + 26.0, 14.0, C::WHITE);
+            let w = (app.gfx.text_width(short, 11.5, 700) + 14.0).min(body.w - 12.0);
+            let b = R::centered(cx, body.bottom() - 32.0, w, 22.0);
+            cv.fill_rrect(b, 7.0, accent);
+            cv.text(short, b, 11.5, 700, readable_on(accent), Align::Center);
+        }
+        Hud::Wifi { connected, name } => {
+            cv.glyph(if *connected { icon::WIFI } else { icon::WIFI_OFF }, cx, body.y + 22.0, 14.0, if *connected { C::WHITE } else { C::hex(0xFF6B5A) });
+            cv.text(if *connected { "Connected" } else { "No internet" }, R::new(body.x + 10.0, body.y + 40.0, body.w - 20.0, 18.0), 12.5, 650, C::WHITE, Align::Center);
+            cv.text(name, R::new(body.x + 10.0, body.y + 60.0, body.w - 20.0, 18.0), 11.5, 500, DIM, Align::Center);
+        }
+        Hud::Headphones { name, connected } => {
+            cv.glyph(icon::HEADPHONE, cx, body.y + 22.0, 14.0, if *connected { accent } else { DIM });
+            cv.text(name, R::new(body.x + 10.0, body.y + 40.0, body.w - 20.0, 18.0), 12.5, 650, C::WHITE, Align::Center);
+            cv.text(if *connected { "Connected" } else { "Disconnected" }, R::new(body.x + 10.0, body.y + 60.0, body.w - 20.0, 18.0), 11.5, 500, DIM, Align::Center);
+        }
+        Hud::Clipboard { image, preview } => {
+            cv.glyph(if *image { icon::IMAGE } else { icon::CLIPBOARD }, cx, body.y + 22.0, 14.0, accent);
+            cv.text(if *image { "Image copied" } else { "Copied" }, R::new(body.x + 10.0, body.y + 40.0, body.w - 20.0, 18.0), 12.5, 650, C::WHITE, Align::Center);
+            cv.text(preview, R::new(body.x + 10.0, body.y + 60.0, body.w - 20.0, 18.0), 11.5, 500, DIM, Align::Center);
+        }
+    }
+}
+
 pub fn battery_icon(cv: &Canvas, cx: f32, cy: f32, percent: u8, charging: bool, accent: C) {
     let r = R::centered(cx - 1.0, cy, 20.0, 10.0);
     cv.stroke_rrect(r, 3.0, C::WHITE.a(0.8), 1.2);
@@ -510,6 +749,9 @@ pub fn battery_icon(cv: &Canvas, cx: f32, cy: f32, percent: u8, charging: bool, 
 
 /// Where the lyric line under the notch goes, and how far it has faded in; None while it is not shown.
 fn pill_place(app: &App, body: R) -> Option<(R, f32)> {
+    if !app.cfg.music_shown() {
+        return None;
+    }
     let a = app.notch.pill_alpha.value.clamp(0.0, 1.0);
     let look = app.cfg.lyric_look();
     if a < 0.01 || !look.below_notch() || app.notch.notice.is_some() || app.notch.pill_line.is_none() {
@@ -517,7 +759,13 @@ fn pill_place(app: &App, body: R) -> Option<(R, f32)> {
     }
     let h = app.notch.pill_h.value.max(look.one_line_height());
     let w = app.notch.pill_w.value.max(40.0);
-    Some((R::centered(body.cx(), body.bottom() + 8.0 + h / 2.0 - (1.0 - a) * 8.0, w, h), a))
+    let px = outside_x(app, body, w);
+    let cy = if outside_above(app) {
+        body.y - 8.0 - h / 2.0 + (1.0 - a) * 8.0
+    } else {
+        body.bottom() + 8.0 + h / 2.0 - (1.0 - a) * 8.0
+    };
+    Some((R::new(px, cy - h / 2.0, w, h), a))
 }
 
 /// The lyric pill is a second glass capsule when the notch is glass and the pill is not tinted.
@@ -539,8 +787,8 @@ fn prepare_glass(cv: &mut Canvas, app: &mut App, body: R, radius: f32, shade: f3
     let scale = app.notch.scale;
     let (w, h) = ((app.notch.win.0 * scale).ceil() as i32, (app.notch.win.1 * scale).ceil() as i32);
     host::prepare(app, Capsule { rect: body, radius }, pill, shade, w, h);
-    let gap = app.notch.gap.value.max(0.0);
-    app.notch.glass.paint(cv, gap, scale)
+    let top_pad = crate::notch::effective_top_pad(app);
+    app.notch.glass.paint(cv, top_pad, scale)
 }
 
 /// The current lyric line under the closed notch, in the chosen style (see `lyric_style`).
@@ -573,7 +821,13 @@ fn draw_pill(cv: &mut Canvas, app: &mut App, body: R) {
 fn draw_expanded(cv: &mut Canvas, app: &mut App, body: R) {
     let pages = notch::visible_pages(app);
     let page = app.notch.shown_page();
-    draw_page_bar(cv, app, body, &pages, page);
+    let side = notch::side_anchor(app);
+    let vertical = side != notch::SideEdge::None;
+    if vertical {
+        draw_vertical_page_bar(cv, app, body, &pages, page, side);
+    } else {
+        draw_page_bar(cv, app, body, &pages, page);
+    }
     let pos = app.notch.page_pos.value;
     for (i, p) in pages.iter().enumerate() {
         let d = i as f32 - pos;
@@ -589,7 +843,12 @@ fn draw_expanded(cv: &mut Canvas, app: &mut App, body: R) {
         if alpha <= 0.01 {
             continue;
         }
-        let area = R::new(body.x + 24.0 + d * 70.0, 40.0, body.w - 48.0, body.h - 40.0 - 18.0);
+        let area = if vertical {
+            let x = if side == notch::SideEdge::Left { body.x + 46.0 } else { body.x + 18.0 };
+            R::new(x, 40.0 + d * 60.0, body.w - 64.0, body.h - 56.0)
+        } else {
+            R::new(body.x + 24.0 + d * 70.0, 40.0, body.w - 48.0, body.h - 40.0 - 18.0)
+        };
         let keep = app.notch.hits.len();
         cv.push_opacity(alpha);
         match p {
@@ -601,6 +860,10 @@ fn draw_expanded(cv: &mut Canvas, app: &mut App, body: R) {
             Page::Todo => pages::todo(cv, app, area),
             Page::Calendar => pages::calendar(cv, app, area),
             Page::Stats => pages::stats(cv, app, area),
+            Page::System => pages::extra::system(cv, app, area),
+            Page::Mixer => pages::extra::mixer(cv, app, area),
+            Page::Notes => pages::extra::notes(cv, app, area),
+            Page::Clock => pages::extra::clock(cv, app, area),
             Page::Updates => pages::updates(cv, app, area),
         }
         cv.pop();
@@ -613,38 +876,112 @@ fn draw_expanded(cv: &mut Canvas, app: &mut App, body: R) {
 fn draw_page_bar(cv: &mut Canvas, app: &mut App, body: R, pages: &[Page], current: Page) {
     let cy = 19.0;
     let (mx, my) = app.notch.mouse;
-    let bar_hover = app.notch.hovering && my < 34.0 && (mx - body.cx()).abs() < 140.0;
-    let accent = accent(app);
     let n = pages.len() as f32;
-    let spacing = if bar_hover { 30.0 } else { 13.0 };
+    let expanded_half = ((n - 1.0).max(0.0) * 30.0 / 2.0 + 20.0).max(140.0);
+    let on_dot = matches!(app.notch.hover, Some(Hit::PageDot(_)));
+    let bar_hover = app.notch.hovering && (on_dot || (my < 36.0 && (mx - body.cx()).abs() <= expanded_half));
+    app.notch.page_bar_hover.set(if bar_hover { 1.0 } else { 0.0 });
+    let t = app.notch.page_bar_hover.value.clamp(0.0, 1.0);
+    let accent = accent(app);
+    let spacing = 13.0 + 17.0 * t;
     let x0 = body.cx() - spacing * (n - 1.0) / 2.0;
     for (i, p) in pages.iter().enumerate() {
         let x = x0 + i as f32 * spacing;
         let active = *p == current;
         hit(app, R::centered(x, cy, spacing.max(22.0), 26.0), Hit::PageDot(*p));
-        if bar_hover {
+        if t > 0.15 {
             if active {
-                cv.fill_circle(x, cy, 12.0, accent.a(0.22));
+                cv.fill_circle(x, cy, 12.0, accent.a(0.22 * t));
             } else if hovered(app, Hit::PageDot(*p)) {
-                cv.fill_circle(x, cy, 12.0, FAINT);
+                cv.fill_circle(x, cy, 12.0, FAINT.a(0.08 * t));
             }
-            let col = if active { accent } else { DIM };
+            let col = if active { accent.a(t) } else { DIM.a(0.56 * t) };
             if *p == Page::Water {
                 crate::pages::water_icon(cv, x, cy, 13.0, col);
             } else {
                 cv.glyph(p.icon(), x, cy, 12.0, col);
             }
-        } else if active {
-            cv.fill_rrect(R::centered(x, cy, 14.0, 5.0), 2.5, accent);
-        } else {
-            cv.fill_circle(x, cy, 2.5, C::WHITE.a(0.35));
-            if *p == Page::Updates {
-                cv.stroke_circle(x, cy, 5.0, accent, 1.5);
+        }
+        if t < 0.85 {
+            let dot_a = 1.0 - t;
+            if active {
+                cv.fill_rrect(R::centered(x, cy, 14.0, 5.0), 2.5, accent.a(dot_a));
+            } else {
+                cv.fill_circle(x, cy, 2.5, C::WHITE.a(0.35 * dot_a));
+                if *p == Page::Updates {
+                    cv.stroke_circle(x, cy, 5.0, accent.a(dot_a), 1.5);
+                }
             }
         }
     }
     cv.text(current.label(), R::new(body.x + 26.0, cy - 9.0, 120.0, 18.0), 12.0, 650, DIM, Align::Left);
+    let pin_x = body.right() - 56.0;
+    if app.cfg.pin_open {
+        cv.fill_circle(pin_x, cy, 11.5, accent.a(0.22));
+    }
+    let pin_col = if app.cfg.pin_open { readable_tint(cv, accent) } else { DIM };
+    icon_button(cv, app, pin_x, cy, 11.0, icon::PIN, Hit::Pin, pin_col);
     icon_button(cv, app, body.right() - 30.0, cy, 11.0, icon::SETTINGS, Hit::Settings, DIM);
+}
+
+fn draw_vertical_page_bar(cv: &mut Canvas, app: &mut App, body: R, pages: &[Page], current: Page, side: notch::SideEdge) {
+    let rail_x = if side == notch::SideEdge::Left { body.x + 22.0 } else { body.right() - 22.0 };
+    let content_x = if side == notch::SideEdge::Left { body.x + 46.0 } else { body.x + 18.0 };
+    let (mx, my) = app.notch.mouse;
+    let n = pages.len() as f32;
+    let rail_hover = app.notch.hovering
+        && (matches!(app.notch.hover, Some(Hit::PageDot(_))) || ((mx - rail_x).abs() <= 20.0 && my >= 32.0 && my <= body.bottom() - 12.0));
+    app.notch.page_bar_hover.set(if rail_hover { 1.0 } else { 0.0 });
+    let t = app.notch.page_bar_hover.value.clamp(0.0, 1.0);
+    let accent = accent(app);
+
+    // Subtle vertical rail divider separating the icon rail from page content.
+    let div_x = if side == notch::SideEdge::Left { body.x + 38.0 } else { body.right() - 38.0 };
+    cv.line(div_x, 16.0, div_x, body.bottom() - 16.0, C::WHITE.a(0.06), 1.0);
+
+    let max_span = (body.h - 68.0).max(80.0);
+    let spacing = ((14.0 + 14.0 * t) * n).min(max_span) / n.max(1.0);
+    let y0 = (body.cy() + 10.0) - spacing * (n - 1.0) / 2.0;
+    for (i, p) in pages.iter().enumerate() {
+        let y = y0 + i as f32 * spacing;
+        let active = *p == current;
+        hit(app, R::centered(rail_x, y, 28.0, spacing.max(20.0)), Hit::PageDot(*p));
+        if t > 0.15 {
+            if active {
+                cv.fill_circle(rail_x, y, 11.0, accent.a(0.22 * t));
+            } else if hovered(app, Hit::PageDot(*p)) {
+                cv.fill_circle(rail_x, y, 11.0, FAINT.a(0.08 * t));
+            }
+            let col = if active { accent.a(t) } else { DIM.a(0.56 * t) };
+            if *p == Page::Water {
+                crate::pages::water_icon(cv, rail_x, y, 12.0, col);
+            } else {
+                cv.glyph(p.icon(), rail_x, y, 11.5, col);
+            }
+        }
+        if t < 0.85 {
+            let dot_a = 1.0 - t;
+            if active {
+                cv.fill_rrect(R::centered(rail_x, y, 5.0, 14.0), 2.5, accent.a(dot_a));
+            } else {
+                cv.fill_circle(rail_x, y, 2.5, C::WHITE.a(0.35 * dot_a));
+                if *p == Page::Updates {
+                    cv.stroke_circle(rail_x, y, 5.0, accent.a(dot_a), 1.5);
+                }
+            }
+        }
+    }
+
+    let cy = 19.0;
+    cv.text(current.label(), R::new(content_x, cy - 9.0, 120.0, 18.0), 12.0, 650, DIM, Align::Left);
+    let right_edge = if side == notch::SideEdge::Left { body.right() - 18.0 } else { body.right() - 48.0 };
+    let pin_x = right_edge - 26.0;
+    if app.cfg.pin_open {
+        cv.fill_circle(pin_x, cy, 11.5, accent.a(0.22));
+    }
+    let pin_col = if app.cfg.pin_open { readable_tint(cv, accent) } else { DIM };
+    icon_button(cv, app, pin_x, cy, 11.0, icon::PIN, Hit::Pin, pin_col);
+    icon_button(cv, app, right_edge, cy, 11.0, icon::SETTINGS, Hit::Settings, DIM);
 }
 
 pub fn draw_field(cv: &Canvas, app: &App, r: R, field: &TextField, placeholder: &str) {
@@ -707,23 +1044,38 @@ pub(crate) fn volume_fraction(track: R, x: f32, y: f32) -> f32 {
 }
 
 pub fn todo_overflow(app: &App) -> f32 {
-    let rows = pages::visible_todos(app).len() as f32;
+    let tp = app.cfg.pages.todo;
+    let rows = pages::visible_todo_count(app) as f32;
     let (_, h) = Page::Todo.size(false);
     let header = if app.notch.task_day.is_some() { 28.0 } else { 0.0 };
     let editing = app.notch.due_edit.is_some() || app.notch.field.as_ref()
         .is_some_and(|f| matches!(f.target, EditTarget::NewTask | EditTarget::ReminderTime));
-    let bottom = if app.notch.task_error.is_some() { 96.0 } else if editing { 72.0 } else { 36.0 };
-    let list_h = (h - 40.0 - 18.0 - header - 26.0 - bottom).max(0.0);
-    (rows * pages::TODO_ROW - list_h).max(0.0)
+    let bottom = if !tp.show_add_bar && !editing { 0.0 } else if app.notch.task_error.is_some() { 96.0 } else if editing { 72.0 } else { 36.0 };
+    let top_pad = if app.notch.task_day.is_some() || tp.show_progress || tp.show_done_toggle || tp.show_add_bar { 26.0 } else { 0.0 };
+    let list_h = (h - 40.0 - 18.0 - header - top_pad - bottom).max(0.0);
+    let row_step = if tp.layout == 1 { 24.0 } else { pages::TODO_ROW };
+    (rows * row_step - list_h).max(0.0)
 }
 
 pub fn shelf_overflow(app: &App) -> f32 {
+    if notch::side_anchor(app) != notch::SideEdge::None {
+        let (_, h) = Page::Shelf.vertical_size(false);
+        let list_h = (h - 56.0 - 28.0).max(0.0);
+        let rows = app.shelf.items.len().div_ceil(2) as f32;
+        return (rows * 120.0 - list_h).max(0.0);
+    }
     let (w, _) = Page::Shelf.size(false);
     let total = app.shelf.items.len() as f32 * (pages::TILE_W + 10.0);
     (total - (w - 48.0)).max(0.0)
 }
 
 pub fn clip_overflow(app: &App) -> f32 {
+    if notch::side_anchor(app) != notch::SideEdge::None {
+        let (_, h) = Page::Clipboard.vertical_size(false);
+        let list_h = (h - 56.0 - 28.0).max(0.0);
+        let rows = app.clips.items.len().div_ceil(2) as f32;
+        return (rows * 120.0 - list_h).max(0.0);
+    }
     let (w, _) = Page::Clipboard.size(false);
     let total = app.clips.items.len() as f32 * (pages::TILE_W + 10.0);
     (total - (w - 48.0)).max(0.0)
@@ -769,8 +1121,17 @@ pub fn click(app: &mut App, h: Hit, (ctrl, shift): (bool, bool)) {
             _ => {},
         },
         Hit::UpdateNotes => crate::sys::open_url(&format!("https://github.com/{}/releases", crate::update::REPO)),
+        Hit::Pin => {
+            let mut c = app.cfg.clone();
+            c.pin_open = !c.pin_open;
+            let pinned = c.pin_open;
+            app.set_config(c);
+            notch::notice(app, if pinned { "Notch pinned open" } else { "Notch unpinned" });
+        }
         Hit::Settings => {
-            notch::collapse(app);
+            if !app.cfg.pin_open {
+                notch::collapse(app);
+            }
             crate::app::defer(Deferred::OpenSettings(None));
         }
         Hit::Prev => media::command(Command::Previous),
@@ -783,6 +1144,25 @@ pub fn click(app: &mut App, h: Hit, (ctrl, shift): (bool, bool)) {
             }
             media::command(Command::PlayPause);
         }
+        Hit::MusicArt => match app.cfg.pages.music.art_click {
+            1 => {
+                app.notch.recent_view = !app.notch.recent_view;
+                app.notch.lyrics_view &= !app.notch.recent_view;
+            }
+            2 => {
+                app.notch.lyrics_view = !app.notch.lyrics_view;
+                app.notch.recent_view &= !app.notch.lyrics_view;
+            }
+            _ => {
+                if let Some(m) = app.media.as_mut() {
+                    let pos = m.position_ms();
+                    m.info.position_ms = pos;
+                    m.at = Instant::now();
+                    m.info.playing = !m.info.playing;
+                }
+                media::command(Command::PlayPause);
+            }
+        },
         Hit::Next => media::command(Command::Next),
         Hit::Source => media::command(Command::NextSource),
         Hit::Seek | Hit::VolumeBar => {}
@@ -887,7 +1267,8 @@ pub fn click(app: &mut App, h: Hit, (ctrl, shift): (bool, bool)) {
             app.pomo.select(phase, &d);
             notch::schedule(app);
         }
-        Hit::Drink => drink(app, now),
+        Hit::Drink => drink_amount(app, now, app.cfg.glass_ml),
+        Hit::DrinkHalf => drink_amount(app, now, 500),
         Hit::WaterUndo => {
             if app.water.undo_today(now) {
                 app.save_water();
@@ -899,6 +1280,9 @@ pub fn click(app: &mut App, h: Hit, (ctrl, shift): (bool, bool)) {
             if let Some(clip) = app.clips.items.get(i).cloned() {
                 if crate::clips::copy_back(app.notch.hwnd, &clip) {
                     notch::notice(app, "Copied");
+                    if app.cfg.pages.clipboard.click_action == 1 {
+                        notch::collapse(app);
+                    }
                 }
             }
         }
@@ -1063,6 +1447,70 @@ pub fn click(app: &mut App, h: Hit, (ctrl, shift): (bool, bool)) {
             notch::set_page(app, Page::Todo);
             notch::begin_task_day(app, Some(day));
         }
+        Hit::MixerVol(_) => {}
+        Hit::MixerMute(i) => {
+            if let (Some(session), Some(audio)) = (app.notch.mixer_sessions.get_mut(i), app.audio.as_ref()) {
+                audio.toggle_target_mute(&session.id);
+                session.muted = !session.muted;
+            }
+        }
+        Hit::NoteField => {
+            app.notch.field = Some(TextField { target: EditTarget::NewNote, text: String::new(), caret: 0 });
+        }
+        Hit::NoteAdd => notch::commit_field(app),
+        Hit::NotePaste => {
+            if let Some(txt) = notch::clipboard_text() {
+                if app.notes.add(&txt, store::now()).is_some() {
+                    app.save_notes();
+                    notch::notice(app, "Note saved");
+                }
+            }
+        }
+        Hit::NoteCopy(id) => {
+            if let Some(n) = app.notes.items.iter().find(|n| n.id == id).cloned() {
+                if app.cfg.pages.notes.click_action == 1 {
+                    let caret = n.text.chars().count();
+                    app.notch.field = Some(TextField { target: EditTarget::EditNote(id), text: n.text, caret });
+                } else if crate::sys::copy_text(app.notch.hwnd, &n.text) {
+                    notch::notice(app, "Copied");
+                }
+            }
+        }
+        Hit::NoteDelete(id) => {
+            if app.notes.delete(id) {
+                app.save_notes();
+            }
+        }
+        Hit::ClockAdd => {
+            app.notch.clock_picker = !app.notch.clock_picker;
+        }
+        Hit::ClockPreset(i) => {
+            if let Some(&(city, off)) = pages::extra::WORLD_PRESETS.get(i) {
+                if let Some(pos) = app.cfg.world_clocks.iter().position(|(n, _)| n == city) {
+                    app.cfg.world_clocks.remove(pos);
+                } else if app.cfg.world_clocks.len() < 8 {
+                    app.cfg.world_clocks.push((city.to_string(), off));
+                }
+                crate::config::save_json("config.json", &app.cfg);
+            }
+        }
+        Hit::ClockDelete(i) => {
+            if i < app.cfg.world_clocks.len() {
+                app.cfg.world_clocks.remove(i);
+                crate::config::save_json("config.json", &app.cfg);
+            }
+        }
+        Hit::ClockCopy(i) => {
+            if let Some((city, off_min)) = app.cfg.world_clocks.get(i) {
+                if let Some(tz) = chrono::FixedOffset::east_opt(off_min * 60) {
+                    let dt = chrono::Utc::now().with_timezone(&tz);
+                    let t = if app.cfg.clock_format == 2 { dt.format("%I:%M %p").to_string() } else { dt.format("%H:%M").to_string() };
+                    if crate::sys::copy_text(app.notch.hwnd, &format!("{city}: {t}")) {
+                        notch::notice(app, "Time copied");
+                    }
+                }
+            }
+        }
         Hit::AlertPrimary => crate::alerts::action(app, true),
         Hit::AlertSecondary => crate::alerts::action(app, false),
         Hit::AlertClose => { app.notch.alert = None; crate::sound::stop(); },
@@ -1071,8 +1519,12 @@ pub fn click(app: &mut App, h: Hit, (ctrl, shift): (bool, bool)) {
 }
 
 pub fn drink(app: &mut App, now: i64) {
+    drink_amount(app, now, app.cfg.glass_ml);
+}
+
+fn drink_amount(app: &mut App, now: i64, ml: u32) {
     let before = app.water.today(now);
-    app.water.drink(now, app.cfg.glass_ml);
+    app.water.drink(now, ml);
     app.save_water();
     app.notch.water_fill.kick(-1.2);
     if before < app.cfg.goal_ml && app.water.today(now) >= app.cfg.goal_ml {
@@ -1099,7 +1551,15 @@ fn shelf_click(app: &mut App, i: usize, ctrl: bool, shift: bool) {
     }
     n.shelf_anchor = Some(i);
     match app.shelf.items.get(i).cloned() {
-        Some(store::ShelfItem::File { path }) => crate::sys::open(&path),
+        Some(store::ShelfItem::File { path }) => match app.cfg.pages.shelf.click_action {
+            1 => crate::sys::open(path.parent().unwrap_or(&path)),
+            2 => {
+                if crate::sys::copy_text(app.notch.hwnd, &path.display().to_string()) {
+                    notch::notice(app, "Path copied");
+                }
+            }
+            _ => crate::sys::open(&path),
+        },
         Some(store::ShelfItem::Text { text }) => {
             if crate::sys::copy_text(app.notch.hwnd, &text) {
                 notch::notice(app, "Copied");

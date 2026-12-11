@@ -49,10 +49,17 @@ pub struct App {
     pub todos: Todos,
     pub water: Water,
     pub shelf: Shelf,
+    pub notes: crate::notes::Notes,
+    pub sys_metrics: crate::sys::SysMetrics,
+    pub cpu_history: Vec<f32>,
+    pub ram_history: Vec<f32>,
+    pub cpu_prev: Option<(u64, u64)>,
+    pub sys_sampled_at: std::time::Instant,
     pub audio: Option<Audio>,
     pub media: Option<Media>,
     pub artwork: Option<(u64, IWICBitmapSource)>,
     pub art_color: Option<C>,
+    pub art_colors: Option<[C; 2]>,
     pub lyrics: Vec<Line>,
     pub lyrics_key: u64,
     /// Where the lyrics on screen came from and whether they are timed; None while there are none.
@@ -169,6 +176,26 @@ impl App {
     }
     pub fn save_shelf(&self) {
         config::save_json("shelf.json", &self.shelf);
+    }
+
+    pub fn save_notes(&self) {
+        config::save_json("notes.json", &self.notes);
+    }
+
+    pub fn sample_sys_if_due(&mut self) {
+        if self.sys_sampled_at.elapsed() >= std::time::Duration::from_millis(1200) {
+            self.sys_sampled_at = std::time::Instant::now();
+            let m = crate::sys::system_metrics(&mut self.cpu_prev);
+            self.cpu_history.push(m.cpu_pct);
+            if self.cpu_history.len() > 28 {
+                self.cpu_history.remove(0);
+            }
+            self.ram_history.push(m.ram_pct);
+            if self.ram_history.len() > 28 {
+                self.ram_history.remove(0);
+            }
+            self.sys_metrics = m;
+        }
     }
     pub fn save_stats(&self) {
         config::save_json("stats.json", &self.stats);

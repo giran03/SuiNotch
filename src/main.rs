@@ -32,6 +32,8 @@ mod mascot;
 mod media;
 mod netease;
 mod notch;
+mod notes;
+mod page_cfg;
 mod pages;
 mod pomodoro;
 mod profile;
@@ -101,6 +103,7 @@ fn run() -> windows::core::Result<()> {
     let mut cfg: config::Config = config::load_json::<config::Config>("config.json").sanitized();
     sys::refresh_system_accent();
     let gfx = Rc::new(gfx::Gfx::new()?);
+    gfx.apply_style(cfg.font_family, cfg.ui_density);
     let events = events::init();
     let notch = notch::Notch::create(&cfg)?;
     // Fresh installs and updates open this version's release notes once.
@@ -119,10 +122,17 @@ fn run() -> windows::core::Result<()> {
         todos: config::load_json("todos.json"),
         water: config::load_json("water.json"),
         shelf: config::load_json("shelf.json"),
+        notes: config::load_json("notes.json"),
+        sys_metrics: Default::default(),
+        cpu_history: Vec::new(),
+        ram_history: Vec::new(),
+        cpu_prev: None,
+        sys_sampled_at: Instant::now() - std::time::Duration::from_secs(10),
         audio: sys::Audio::new().map_err(|e| log(&format!("volume control unavailable: {e}"))).ok(),
         media: None,
         artwork: None,
         art_color: None,
+        art_colors: None,
         lyrics: Vec::new(),
         lyrics_key: 0,
         lyrics_source: None,

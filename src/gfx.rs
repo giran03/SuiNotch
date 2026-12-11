@@ -1,6 +1,6 @@
 //! Direct2D + DirectWrite drawing helpers shared by the notch and the settings window.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
@@ -30,6 +30,7 @@ pub mod icon {
     pub const MUTE: char = '\u{E74F}';
     pub const BRIGHTNESS: char = '\u{E706}';
     pub const SETTINGS: char = '\u{E713}';
+    pub const PIN: char = '\u{E718}';
     pub const ADD: char = '\u{E710}';
     pub const DELETE: char = '\u{E74D}';
     pub const CHECK: char = '\u{E73E}';
@@ -161,6 +162,8 @@ pub struct Gfx {
     display_font: PCWSTR,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
     measured: RefCell<(usize, MeasureMap)>,
+    font_choice: std::cell::Cell<usize>,
+    density: std::cell::Cell<usize>,
 }
 
 impl Gfx {
@@ -183,19 +186,54 @@ impl Gfx {
             let text_font = if has(w!("Segoe UI Variable Text")) { w!("Segoe UI Variable Text") } else { w!("Segoe UI") };
             let display_font =
                 if has(w!("Segoe UI Variable Display")) { w!("Segoe UI Variable Display") } else { w!("Segoe UI") };
-            Ok(Gfx { d2d, dw, wic, icon_font, text_font, display_font, formats: RefCell::new(HashMap::new()), measured: RefCell::new((0, HashMap::new())) })
+            Ok(Gfx {
+                d2d,
+                dw,
+                wic,
+                icon_font,
+                text_font,
+                display_font,
+                formats: RefCell::new(HashMap::new()),
+                measured: RefCell::new((0, HashMap::new())),
+                font_choice: std::cell::Cell::new(0),
+                density: std::cell::Cell::new(0),
+            })
+        }
+    }
+
+    pub fn apply_style(&self, font_family: usize, density: usize) {
+        if self.font_choice.get() != font_family || self.density.get() != density {
+            self.font_choice.set(font_family);
+            self.density.set(density);
+            self.formats.borrow_mut().clear();
+            self.measured.borrow_mut().1.clear();
         }
     }
 
     fn format(&self, font: Font, size: f32, weight: i32, align: Align, wrap: bool) -> Option<IDWriteTextFormat> {
-        let key = FormatKey { font, size_x10: (size * 10.0) as u32, weight, align, wrap };
+        let scale = if font == Font::Icon {
+            1.0
+        } else {
+            match self.density.get() {
+                1 => 0.92,
+                2 => 1.07,
+                _ => 1.0,
+            }
+        };
+        let eff_size = size * scale;
+        let key = FormatKey { font, size_x10: (eff_size * 10.0) as u32, weight, align, wrap };
         if let Some(f) = self.formats.borrow().get(&key) {
             return Some(f.clone());
         }
         let family = match font {
-            Font::Text => self.text_font,
-            Font::Display => self.display_font,
             Font::Icon => self.icon_font,
+            Font::Text | Font::Display => match self.font_choice.get() {
+                1 => w!("Segoe UI"),
+                2 => w!("Bahnschrift"),
+                3 => w!("Consolas"),
+                4 => w!("Georgia"),
+                _ => if font == Font::Display { self.display_font } else { self.text_font },
+            },
         };
         unsafe {
             let f = self
@@ -206,7 +244,7 @@ impl Gfx {
                     DWRITE_FONT_WEIGHT(weight),
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    size,
+                    eff_size,
                     w!(""),
                 )
                 .ok()?;
@@ -357,6 +395,124 @@ pub mod image {
             Some(C((c.0 * boost).min(1.0), (c.1 * boost).min(1.0), (c.2 * boost).min(1.0), 1.0))
         }
     }
+    /// Two-colour vivid gradient extracted from `pbgra`, ported from SuiDock's palette.
+    pub fn vivid_colors(pbgra: &[u8], w: u32, h: u32) -> Option<[C; 2]> {
+        let (w, h) = (w as usize, h as usize);
+        if w == 0 || h == 0 || pbgra.len() != w * h * 4 {
+            return None;
+        }
+        const SAMPLES: usize = 64;
+        const GROUPS: usize = 12;
+        const MIN_CHROMA: f32 = 0.12;
+        const MIN_COLOURFUL: f32 = 0.02;
+        const SECOND_MIN_HUE: f32 = 60.0;
+        const SECOND_MIN_WEIGHT: f32 = 0.15;
+        const MIN_VALUE: f32 = 0.7;
+        const MIN_SATURATION: f32 = 0.45;
+
+        let max_min = |rgb: [f32; 3]| (rgb[0].max(rgb[1]).max(rgb[2]), rgb[0].min(rgb[1]).min(rgb[2]));
+        let hue = |rgb: [f32; 3]| -> f32 {
+            let (max, min) = max_min(rgb);
+            let d = max - min;
+            if d <= f32::EPSILON {
+                return 0.0;
+            }
+            let sixth = if max == rgb[0] {
+                ((rgb[1] - rgb[2]) / d).rem_euclid(6.0)
+            } else if max == rgb[1] {
+                (rgb[2] - rgb[0]) / d + 2.0
+            } else {
+                (rgb[0] - rgb[1]) / d + 4.0
+            };
+            sixth * 60.0
+        };
+        let readable = |rgb: [f32; 3]| -> C {
+            let (max, min) = max_min(rgb);
+            let spread = max - min;
+            let value = max.max(MIN_VALUE);
+            let sat = (spread / max.max(f32::EPSILON)).max(MIN_SATURATION);
+            let [r, g, b] = rgb.map(|v| {
+                let depth = if spread > f32::EPSILON { (max - v) / spread } else { 0.0 };
+                (value * (1.0 - sat * depth)).clamp(0.0, 1.0)
+            });
+            C(r, g, b, 1.0)
+        };
+
+        #[derive(Clone, Copy, Default)]
+        struct Group {
+            sum: [f32; 3],
+            weight: f32,
+        }
+        impl Group {
+            fn add(&mut self, rgb: [f32; 3], weight: f32) {
+                for (s, v) in self.sum.iter_mut().zip(rgb) {
+                    *s += v * weight;
+                }
+                self.weight += weight;
+            }
+            fn merged(self, o: Group) -> Group {
+                Group {
+                    sum: std::array::from_fn(|i| self.sum[i] + o.sum[i]),
+                    weight: self.weight + o.weight,
+                }
+            }
+            fn mean(&self) -> [f32; 3] {
+                self.sum.map(|v| v / self.weight)
+            }
+        }
+
+        let mut groups = [Group::default(); GROUPS];
+        let (mut opaque, mut colourful) = (0u32, 0u32);
+        for y in (0..h).step_by(h.div_ceil(SAMPLES)) {
+            for x in (0..w).step_by(w.div_ceil(SAMPLES)) {
+                let i = (y * w + x) * 4;
+                let px = &pbgra[i..i + 4];
+                if px[3] < 128 {
+                    continue;
+                }
+                opaque += 1;
+                let rgb = [px[2], px[1], px[0]].map(|v| (v as f32 / px[3] as f32).min(1.0));
+                let (max, min) = max_min(rgb);
+                let chroma = max - min;
+                if chroma < MIN_CHROMA {
+                    continue;
+                }
+                colourful += 1;
+                let group = ((hue(rgb) + 15.0) / 30.0) as usize % GROUPS;
+                groups[group].add(rgb, chroma * chroma);
+            }
+        }
+        if colourful == 0 || (colourful as f32) < opaque as f32 * MIN_COLOURFUL {
+            return None;
+        }
+        let pair = |i: usize| groups[i].merged(groups[(i + 1) % GROUPS]);
+        let start = (0..GROUPS).max_by(|&a, &b| pair(a).weight.total_cmp(&pair(b).weight))?;
+        let main = pair(start);
+        let main_hue = hue(main.mean());
+        let free = |i: usize| i != start && i != (start + 1) % GROUPS;
+        let second = (0..GROUPS)
+            .filter(|&i| free(i) && groups[i].weight > 0.0)
+            .map(|i| {
+                let neighbour = [(i + GROUPS - 1) % GROUPS, (i + 1) % GROUPS]
+                    .into_iter()
+                    .filter(|&n| free(n))
+                    .map(|n| groups[n])
+                    .max_by(|a, b| a.weight.total_cmp(&b.weight));
+                groups[i].merged(neighbour.unwrap_or_default())
+            })
+            .filter(|g| g.weight >= main.weight * SECOND_MIN_WEIGHT)
+            .filter(|g| {
+                let d = (hue(g.mean()) - main_hue).rem_euclid(360.0);
+                d.min(360.0 - d) >= SECOND_MIN_HUE
+            })
+            .max_by(|a, b| a.weight.total_cmp(&b.weight));
+        let first = readable(main.mean());
+        let second = match second {
+            Some(g) => readable(g.mean()),
+            None => first.mix(C::WHITE, 0.4),
+        };
+        Some([first, second])
+    }
 }
 
 /// Album art decoded, scaled and colour-sampled off the UI thread.
@@ -366,6 +522,7 @@ pub struct ArtPixels {
     pub h: u32,
     pub pbgra: Vec<u8>,
     pub color: Option<C>,
+    pub colors: Option<[C; 2]>,
 }
 
 /// Decodes artwork bytes on the calling (background) thread with its own WIC factory.
@@ -385,9 +542,34 @@ pub fn decode_art(bytes: &[u8], max_px: u32) -> Option<ArtPixels> {
             source.GetSize(&mut w, &mut h).ok()?;
             let mut pbgra = vec![0u8; (w * h * 4) as usize];
             source.CopyPixels(std::ptr::null(), w * 4, &mut pbgra).ok()?;
-            Some(ArtPixels { w, h, pbgra, color })
+            let colors = image::vivid_colors(&pbgra, w, h).or_else(|| color.map(|c| [c, c.mix(C::WHITE, 0.35)]));
+            Some(ArtPixels { w, h, pbgra, color, colors })
         }
     })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TextShadow {
+    pub color: C,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub softness: f32,
+    pub icons: bool,
+}
+
+impl TextShadow {
+    pub fn from_config(cfg: &crate::config::TextShadowCfg) -> Option<Self> {
+        if !cfg.enabled || cfg.opacity <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            color: C(0.0, 0.0, 0.0, cfg.opacity),
+            offset_x: cfg.offset_x,
+            offset_y: cfg.offset_y,
+            softness: cfg.softness,
+            icons: cfg.icons,
+        })
+    }
 }
 
 /// A frame being drawn. Coordinates are in DIPs; the render target applies the DPI.
@@ -395,16 +577,22 @@ pub struct Canvas<'a> {
     pub gfx: &'a Gfx,
     pub rt: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
+    last_paint: Cell<Option<C>>,
     opacity_stack: Vec<f32>,
     /// While set, pure white is drawn in this colour instead (keeping its alpha): how the notch's
     /// white text and white-alpha fills become dark on light glass.
     pub ink: Option<C>,
+    text_shadow: Option<TextShadow>,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(gfx: &'a Gfx, rt: ID2D1RenderTarget) -> Result<Self> {
         let brush = unsafe { rt.CreateSolidColorBrush(&C::WHITE.d2d(), None)? };
-        Ok(Canvas { gfx, rt, brush, opacity_stack: vec![1.0], ink: None })
+        Ok(Canvas { gfx, rt, brush, last_paint: Cell::new(None), opacity_stack: vec![1.0], ink: None, text_shadow: None })
+    }
+
+    pub fn set_text_shadow(&mut self, shadow: Option<TextShadow>) {
+        self.text_shadow = shadow;
     }
 
     fn paint(&self, c: C) -> &ID2D1SolidColorBrush {
@@ -413,7 +601,11 @@ impl<'a> Canvas<'a> {
             Some(ink) if c.0 == 1.0 && c.1 == 1.0 && c.2 == 1.0 => C(ink.0, ink.1, ink.2, c.3),
             _ => c,
         };
-        unsafe { self.brush.SetColor(&c.a(alpha).d2d()) };
+        let final_c = c.a(alpha);
+        if self.last_paint.get() != Some(final_c) {
+            unsafe { self.brush.SetColor(&final_c.d2d()) };
+            self.last_paint.set(Some(final_c));
+        }
         &self.brush
     }
 
@@ -560,6 +752,24 @@ impl<'a> Canvas<'a> {
         let mut stack = [0u16; 128];
         let mut heap = Vec::new();
         let wide = encode_utf16_buf(s, &mut stack, &mut heap);
+        if let Some(ts) = self.text_shadow.filter(|ts| c.3 > 0.05 && (font != Font::Icon || ts.icons)) {
+            let base = if self.ink.is_some() { C(0.99, 0.99, 0.99, ts.color.3 * 0.45) } else { ts.color };
+            // Skip soft halo passes on tiny or faint labels to halve DirectWrite DrawText calls.
+            if ts.softness > 0.25 && size >= 11.0 && c.3 >= 0.35 {
+                let halo = base.a(base.3 * c.3 * 0.32);
+                for (dx, dy) in [(-ts.softness, ts.softness), (ts.softness, ts.softness)] {
+                    let sr = R::new(r.x + ts.offset_x + dx, r.y + ts.offset_y + dy, r.w, r.h);
+                    unsafe {
+                        self.rt.DrawText(wide, &f, &sr.d2d(), self.paint(halo), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                }
+            }
+            let main = base.a(base.3 * c.3);
+            let sr = R::new(r.x + ts.offset_x, r.y + ts.offset_y, r.w, r.h);
+            unsafe {
+                self.rt.DrawText(wide, &f, &sr.d2d(), self.paint(main), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        }
         unsafe {
             self.rt.DrawText(
                 wide,
@@ -655,6 +865,34 @@ impl<'a> Canvas<'a> {
 
     pub fn translate(&self, dx: f32, dy: f32) {
         unsafe { self.rt.SetTransform(&Matrix3x2::translation(dx, dy)) }
+    }
+
+    pub fn rotate(&self, cx: f32, cy: f32, rad: f32) -> Matrix3x2 {
+        let mut prev = Matrix3x2::identity();
+        unsafe { self.rt.GetTransform(&mut prev) };
+        let (s, c) = rad.sin_cos();
+        let r = Matrix3x2 {
+            M11: c,
+            M12: s,
+            M21: -s,
+            M22: c,
+            M31: cx - c * cx + s * cy,
+            M32: cy - s * cx - c * cy,
+        };
+        let combined = Matrix3x2 {
+            M11: r.M11 * prev.M11 + r.M12 * prev.M21,
+            M12: r.M11 * prev.M12 + r.M12 * prev.M22,
+            M21: r.M21 * prev.M11 + r.M22 * prev.M21,
+            M22: r.M21 * prev.M12 + r.M22 * prev.M22,
+            M31: r.M31 * prev.M11 + r.M32 * prev.M21 + prev.M31,
+            M32: r.M31 * prev.M12 + r.M32 * prev.M22 + prev.M32,
+        };
+        unsafe { self.rt.SetTransform(&combined) };
+        prev
+    }
+
+    pub fn set_transform(&self, m: &Matrix3x2) {
+        unsafe { self.rt.SetTransform(m) }
     }
 
     pub fn reset_transform(&self) {

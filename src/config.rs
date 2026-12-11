@@ -39,6 +39,22 @@ pub struct Config {
     pub stats_page: bool,
     /// Notch pages switched off in Settings, by `Page::key`. Their features keep working.
     pub hidden_pages: Vec<String>,
+    /// Custom order of notch pages, by `Page::key`. Empty uses `Page::ALL`.
+    pub page_order: Vec<String>,
+    /// Hide inactive tabs (such as empty Shelf/Clipboard or idle Music) from the page bar.
+    pub compact_tabs: bool,
+    /// What wins the closed notch when several things are active: Auto, Focus first, Event first, Clock only.
+    pub closed_priority: usize,
+    /// Minutes before an upcoming event to show a countdown in the closed notch (0 = off).
+    pub event_countdown_min: u32,
+    /// Closed-notch music visualizer style: Bars, Mirror, Pulse.
+    pub visualizer_mode: usize,
+    /// UI font family index into `FONT_LABELS`.
+    pub font_family: usize,
+    /// UI density index into `DENSITY_LABELS` (Comfortable, Compact, Spacious).
+    pub ui_density: usize,
+    /// Saved world clocks as (city_label, utc_offset_minutes).
+    pub world_clocks: Vec<(String, i32)>,
     // Display
     pub display: Option<String>,
     /// Move the notch to whichever monitor holds the active window.
@@ -46,6 +62,12 @@ pub struct Config {
     /// The notch moves to the monitor the mouse pointer rests on.
     pub display_follow_mouse: bool,
     pub expand_on_hover: bool,
+    /// Require clicking the closed notch to open it instead of opening on hover.
+    pub click_to_open: bool,
+    /// Keep the notch open when the pointer leaves until Escape or clicking outside.
+    pub keep_open_on_leave: bool,
+    /// Pin the notch open across pointer leaves and window deactivation.
+    pub pin_open: bool,
     pub hover_delay: usize,
     pub hover_close_delay: usize,
     // Appearance
@@ -57,9 +79,18 @@ pub struct Config {
     pub notch_style: usize,
     /// Space in pixels between the screen edge and a floating notch.
     pub notch_gap: u32,
+    /// Drag the floating island anywhere on screen with magnetic edge/corner snapping.
+    pub free_move: bool,
+    /// Preset edge/corner anchor index (`0..8`), or `8` for a custom dragged position.
+    pub free_anchor: usize,
+    /// Normalized horizontal position (`0.0..=1.0`) within the monitor work area.
+    pub free_x: f32,
+    /// Normalized vertical position (`0.0..=1.0`) within the monitor work area.
+    pub free_y: f32,
     pub animation: usize,
     pub shadow: bool,
     pub artwork_glow: bool,
+    pub text_shadow: TextShadowCfg,
     pub clock_format: usize,
     /// The notch's surface: style, glass optics and glass effects.
     pub liquid: crate::glass::Settings,
@@ -163,6 +194,8 @@ pub struct Config {
     pub update_mode: usize,
     /// Last version whose "What's new" page was shown; a new install or update shows it once.
     pub notes_seen: String,
+    /// Per-page layout, data visibility, and text formatting preferences.
+    pub pages: crate::page_cfg::PagePrefs,
 }
 
 impl Default for Config {
@@ -180,10 +213,21 @@ impl Default for Config {
             sui_reactions: true,
             stats_page: true,
             hidden_pages: Vec::new(),
+            page_order: Vec::new(),
+            compact_tabs: false,
+            closed_priority: 0,
+            event_countdown_min: 15,
+            visualizer_mode: 0,
+            font_family: 0,
+            ui_density: 0,
+            world_clocks: vec![("London".into(), 0), ("New York".into(), -300), ("Tokyo".into(), 540)],
             display: None,
             display_follow: false,
             display_follow_mouse: false,
             expand_on_hover: true,
+            click_to_open: false,
+            keep_open_on_leave: false,
+            pin_open: false,
             hover_delay: 1,
             hover_close_delay: 1,
             accent: 0,
@@ -191,9 +235,14 @@ impl Default for Config {
             roundness: 1,
             notch_style: 0,
             notch_gap: DEFAULT_NOTCH_GAP,
+            free_move: false,
+            free_anchor: 1,
+            free_x: 0.5,
+            free_y: 0.0,
             animation: 1,
             shadow: true,
             artwork_glow: true,
+            text_shadow: TextShadowCfg::default(),
             clock_format: 0,
             liquid: Default::default(),
             lyrics_sources: Default::default(),
@@ -261,11 +310,22 @@ impl Default for Config {
             hud_style: 0,
             update_mode: crate::update::MODE_AUTO,
             notes_seen: String::new(),
+            pages: Default::default(),
         }
     }
 }
 
 pub const NOTCH_STYLE_LABELS: [&str; 3] = ["Docked", "Floating", "Flat"];
+pub const FREE_ANCHORS: [(f32, f32, &str); 8] = [
+    (0.0, 0.0, "Top left"),
+    (0.5, 0.0, "Top center"),
+    (1.0, 0.0, "Top right"),
+    (0.0, 0.5, "Left edge"),
+    (1.0, 0.5, "Right edge"),
+    (0.0, 1.0, "Bottom left"),
+    (0.5, 1.0, "Bottom center"),
+    (1.0, 1.0, "Bottom right"),
+];
 pub const MIN_NOTCH_GAP: u32 = 4;
 pub const MAX_NOTCH_GAP: u32 = 24;
 pub const DEFAULT_NOTCH_GAP: u32 = 8;
@@ -330,6 +390,23 @@ impl Config {
             0.0
         }
     }
+    pub fn free_pos(&self) -> (f32, f32) {
+        if let Some(&(x, y, _)) = FREE_ANCHORS.get(self.free_anchor) {
+            (x, y)
+        } else {
+            (self.free_x.clamp(-0.2, 1.2), self.free_y.clamp(-0.2, 1.2))
+        }
+    }
+    pub fn is_positioned(&self) -> bool {
+        self.free_move || self.free_anchor != 1
+    }
+    pub fn set_free_anchor(&mut self, idx: usize) {
+        self.free_anchor = idx.min(FREE_ANCHORS.len());
+        if let Some(&(x, y, _)) = FREE_ANCHORS.get(self.free_anchor) {
+            self.free_x = x;
+            self.free_y = y;
+        }
+    }
     pub fn animation(&self) -> (f32, f32) {
         ANIMATION[self.animation.min(2)]
     }
@@ -373,6 +450,18 @@ impl Config {
         crate::lyric_style::sanitize(&mut self);
         self.notch_style = self.notch_style.min(NOTCH_STYLE_LABELS.len() - 1);
         self.notch_gap = self.notch_gap.clamp(MIN_NOTCH_GAP, MAX_NOTCH_GAP);
+        if self.free_move {
+            self.notch_style = 1;
+        }
+        self.free_anchor = self.free_anchor.min(FREE_ANCHORS.len());
+        if !self.free_x.is_finite() {
+            self.free_x = 0.5;
+        }
+        if !self.free_y.is_finite() {
+            self.free_y = 0.0;
+        }
+        self.free_x = self.free_x.clamp(-0.2, 1.2);
+        self.free_y = self.free_y.clamp(-0.2, 1.2);
         self.timer_min = self.timer_min.clamp(1, crate::timers::MAX_MIN);
         self.clipboard_limit = self.clipboard_limit.clamp(crate::clips::MIN_LIMIT, crate::clips::MAX_LIMIT);
         self.clipboard_keep = self.clipboard_keep.min(crate::clips::KEEP_MIN.len() - 1);
@@ -391,6 +480,15 @@ impl Config {
         self.stats_page = true;
         self.hidden_pages.sort();
         self.hidden_pages.dedup();
+        self.closed_priority = self.closed_priority.min(CLOSED_PRIORITY_LABELS.len() - 1);
+        self.event_countdown_min = self.event_countdown_min.min(60);
+        self.visualizer_mode = self.visualizer_mode.min(VISUALIZER_LABELS.len() - 1);
+        self.font_family = self.font_family.min(FONT_LABELS.len() - 1);
+        self.ui_density = self.ui_density.min(DENSITY_LABELS.len() - 1);
+        self.world_clocks.retain(|(name, off)| !name.trim().is_empty() && (-720..=840).contains(off));
+        self.world_clocks.truncate(8);
+        self.text_shadow.sanitize();
+        self.pages.sanitize();
         self
     }
 
@@ -398,10 +496,55 @@ impl Config {
     pub fn page_shown(&self, key: &str) -> bool {
         !self.hidden_pages.iter().any(|k| k == key)
     }
+
+    /// Whether the Music page (and its closed-notch now-playing/lyrics UI) is switched on.
+    pub fn music_shown(&self) -> bool {
+        self.page_shown("music")
+    }
 }
 
 /// Most times a song's lyrics are searched for again after the first try finds nothing.
 pub const MAX_LYRICS_RETRIES: u32 = 10;
+
+pub const CLOSED_PRIORITY_LABELS: [&str; 4] = ["Auto", "Focus first", "Event first", "Clock only"];
+pub const VISUALIZER_LABELS: [&str; 3] = ["Bars", "Mirror", "Pulse"];
+pub const FONT_LABELS: [&str; 5] = ["System", "Segoe UI", "Bahnschrift", "Consolas", "Georgia"];
+pub const DENSITY_LABELS: [&str; 3] = ["Comfortable", "Compact", "Spacious"];
+
+/// Lightweight drop shadow for notch text and icons (ported from SuiDock).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextShadowCfg {
+    pub enabled: bool,
+    pub opacity: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub softness: f32,
+    pub icons: bool,
+}
+
+impl Default for TextShadowCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            opacity: 0.45,
+            offset_x: 0.0,
+            offset_y: 1.0,
+            softness: 1.0,
+            icons: true,
+        }
+    }
+}
+
+impl TextShadowCfg {
+    pub fn sanitize(&mut self) {
+        let def = Self::default();
+        self.opacity = if self.opacity.is_finite() { self.opacity.clamp(0.0, 1.0) } else { def.opacity };
+        self.offset_x = if self.offset_x.is_finite() { self.offset_x.clamp(-4.0, 4.0) } else { def.offset_x };
+        self.offset_y = if self.offset_y.is_finite() { self.offset_y.clamp(-4.0, 4.0) } else { def.offset_y };
+        self.softness = if self.softness.is_finite() { self.softness.clamp(0.0, 2.0) } else { def.softness };
+    }
+}
 
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -543,5 +686,17 @@ mod tests {
         let sanitized = oob.sanitized();
         assert_eq!(sanitized.hover_close_delay, HOVER_CLOSE_DELAYS_MS.len() - 1);
         assert_eq!(sanitized.hover_delay, HOVER_DELAYS_MS.len() - 1);
+    }
+
+    #[test]
+    fn free_move_forces_floating_and_clamps_anchors() {
+        let mut c = Config { free_move: true, notch_style: 0, free_anchor: 99, free_x: f32::NAN, free_y: 5.0, ..Config::default() }.sanitized();
+        assert_eq!(c.style(), NotchStyle::Floating);
+        assert_eq!(c.free_anchor, FREE_ANCHORS.len());
+        assert_eq!(c.free_pos(), (0.5, 1.2));
+
+        c.set_free_anchor(7);
+        assert_eq!(c.free_anchor, 7);
+        assert_eq!(c.free_pos(), (1.0, 1.0));
     }
 }

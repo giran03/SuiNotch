@@ -8,6 +8,15 @@ pub mod backdrop;
 pub mod gpu;
 pub mod host;
 pub mod live;
+pub mod song_tint;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> f32 {
+    1.0
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -153,6 +162,12 @@ pub struct Settings {
     pub droplet: bool,
     pub prism_hover: bool,
     pub accent_bleed: bool,
+    #[serde(default = "default_true")]
+    pub gradient_from_music: bool,
+    #[serde(default = "default_one")]
+    pub song_gradient_intensity: f32,
+    #[serde(default = "default_true")]
+    pub song_gradient_animate: bool,
 }
 
 impl Default for Settings {
@@ -172,6 +187,9 @@ impl Default for Settings {
             droplet: false,
             prism_hover: false,
             accent_bleed: false,
+            gradient_from_music: true,
+            song_gradient_intensity: 1.0,
+            song_gradient_animate: true,
         }
     }
 }
@@ -192,6 +210,10 @@ impl Settings {
         if !self.text_color.is_empty() && self.text_color != "accent" && parse_hex(&self.text_color).is_none() {
             self.text_color.clear();
         }
+        if !self.song_gradient_intensity.is_finite() {
+            self.song_gradient_intensity = 1.0;
+        }
+        self.song_gradient_intensity = self.song_gradient_intensity.clamp(0.2, 2.0);
     }
 
     pub fn is_glass(&self) -> bool {

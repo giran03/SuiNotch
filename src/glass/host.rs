@@ -67,6 +67,7 @@ pub struct Host {
     /// The colour the notch's white text is drawn in, when it is not white.
     pub ink: Option<C>,
     luma: Option<(u64, [i32; 4], f32)>,
+    luma_at: Option<Instant>,
     luma_staging: Option<((u32, u32), ID3D11Texture2D)>,
     luma_px: Vec<u8>,
     pub lift: Spring,
@@ -78,6 +79,8 @@ pub struct Host {
     bitmap: Option<((u32, u32), u64, ID2D1Bitmap)>,
     /// A glass picture is ready to draw this frame.
     ready: bool,
+    song_tint: super::song_tint::SongTint,
+    pub song_fading: bool,
 }
 
 impl Default for Host {
@@ -100,6 +103,7 @@ impl Default for Host {
             dark: true,
             ink: None,
             luma: None,
+            luma_at: None,
             luma_staging: None,
             luma_px: Vec::new(),
             lift: Spring::new(LIFT_UNITS, 0.30, 0.8),
@@ -110,6 +114,8 @@ impl Default for Host {
             stamp: 0,
             bitmap: None,
             ready: false,
+            song_tint: Default::default(),
+            song_fading: false,
         };
         h.read_system();
         h
@@ -301,8 +307,20 @@ fn region(app: &App) -> RECT {
     let n = &app.notch;
     let m = &n.monitor.rect;
     let (w, h) = crate::notch::max_window_px(n.scale);
-    let left = (m.left + m.right) / 2 - w / 2 - MARGIN;
-    RECT { left, top: n.monitor.top - MARGIN, right: left + w + 2 * MARGIN, bottom: n.monitor.top + h + MARGIN }
+    if !app.cfg.is_positioned() && (n.pos_x.value - 0.5).abs() < 0.001 && n.pos_y.value.abs() < 0.001 {
+        let left = (m.left + m.right) / 2 - w / 2 - MARGIN;
+        return RECT { left, top: n.monitor.top - MARGIN, right: left + w + 2 * MARGIN, bottom: n.monitor.top + h + MARGIN };
+    }
+    let pw = (n.win.0 * n.scale).ceil() as i32;
+    let (wx, wy) = crate::notch::window_origin_px(app, pw);
+    // Quantize to 256px tiles with extra padding so dragging rarely reallocates the backdrop/capture.
+    let q = 256;
+    let pad = MARGIN + q;
+    let left = ((wx - pad - m.left).div_euclid(q) * q + m.left).max(m.left);
+    let top = ((wy - pad - m.top).div_euclid(q) * q + m.top).max(m.top);
+    let right = (left + w + pad * 2).min(m.right);
+    let bottom = (top + h + pad * 2).min(m.bottom);
+    RECT { left, top, right: right.max(left + 1), bottom: bottom.max(top + 1) }
 }
 
 /// Looks for a new wallpaper behind the notch and reads it on a worker thread. Cheap when nothing
@@ -376,8 +394,14 @@ pub fn sync_live(app: &mut App) {
     let (region, monitor, hwnd) = (region(app), app.notch.monitor.rect, app.notch.hwnd);
     let interval = live::poll_ms(on_battery(app), app.cfg.liquid.capture_fps);
     let g = &mut app.notch.glass;
-    if g.capture.as_ref().is_some_and(|c| !c.covers(monitor, region)) {
+    if g.capture.as_ref().is_some_and(|c| c.monitor() != monitor) {
         g.capture = None;
+    }
+    if let (Some(gpu), Some(cap)) = (g.gpu.as_ref(), g.capture.as_mut()) {
+        if cap.retarget(gpu, region) {
+            g.generation += 1;
+            g.luma = None;
+        }
     }
     if g.capture.is_none() && g.backoff.ready(Instant::now()) {
         // Excluded from capture first, or the glass would refract itself.
@@ -478,20 +502,27 @@ pub fn prepare(app: &mut App, body: Capsule, pill: Option<(Capsule, f32)>, shade
     app.notch.glass.upload_wallpaper();
 
     let n = &app.notch;
-    let (scale, gap) = (n.scale, n.gap.value.max(0.0));
+    let (scale, gap, pos_y) = (n.scale, crate::notch::effective_top_pad(app), n.pos_y.value);
     let region = region(app);
     let m = n.monitor.rect;
-    let window_left = (m.left + m.right) / 2 - w / 2;
-    let style = app.cfg.style();
-    let artwork = app.art_color.filter(|_| app.media.is_some());
+    let (window_left, window_top) = crate::notch::window_origin_px(app, w);
+    let side = crate::notch::side_anchor(app);
+    let style = if side == crate::notch::SideEdge::None && pos_y > 0.05 && app.cfg.style() == NotchStyle::Docked {
+        NotchStyle::Floating
+    } else {
+        app.cfg.style()
+    };
+    let music_active = app.cfg.music_shown() && app.media.is_some();
+    let artwork = app.art_color.filter(|_| music_active);
     let s = app.cfg.liquid.clone();
+    let song_colors = app.art_colors.filter(|_| s.gradient_from_music && music_active);
     let open_k = app.notch.open.value.clamp(0.0, 1.0);
 
     let g = &mut app.notch.glass;
     let Some(gpu) = g.gpu.as_mut() else { return };
     let live_picture = g.capture.as_ref().filter(|c| c.filled).map(|c| &c.backdrop);
     let picture = live_picture.or(g.wall.as_ref());
-    let origin = [(window_left - region.left) as f32, MARGIN as f32];
+    let origin = [(window_left - region.left) as f32, (window_top - region.top) as f32];
 
     // Light or dark follows what is behind the notch itself.
     let need_luma = s.contrast == Contrast::Auto || s.overrides.tint_color.is_none();
@@ -499,12 +530,14 @@ pub fn prepare(app: &mut App, body: Capsule, pill: Option<(Capsule, f32)>, shade
     if need_luma {
         if let Some(t) = picture {
             let area = in_backdrop(body.rect, origin, gap, scale);
+            let morph_throttled = g.luma_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(150));
             luma = match g.luma {
-                Some((gen, a, l)) if gen == g.generation && a == area => Some(l),
+                Some((gen, a, l)) if gen == g.generation && (a == area || morph_throttled) => Some(l),
                 _ => {
                     let measured = t.luma(gpu, area, &mut g.luma_staging, &mut g.luma_px);
                     if let Some(l) = measured {
                         g.luma = Some((g.generation, area, l));
+                        g.luma_at = Some(Instant::now());
                     }
                     measured
                 }
@@ -530,6 +563,20 @@ pub fn prepare(app: &mut App, body: Capsule, pill: Option<(Capsule, f32)>, shade
         optics.tint = optics.tint.mix(C(art.0, art.1, art.2, optics.tint.3), 0.4);
         optics.tint.3 = (optics.tint.3 + 0.08).min(1.0);
     }
+    g.song_fading = g.song_tint.apply(
+        &mut optics,
+        song_colors,
+        g.dark,
+        s.overrides.tint_opacity.is_some(),
+        s.song_gradient_intensity,
+        !g.animations,
+        Instant::now(),
+    );
+    if song_colors.is_some() && s.song_gradient_animate && g.animations && app.media.as_ref().is_some_and(|m| m.info.playing) {
+        let secs = app.started.elapsed().as_secs_f32();
+        optics.grad_angle += (secs * 0.45).sin() * 20.0;
+        g.song_fading = true;
+    }
 
     let mut p = Params::default();
     p.set_optics(&optics, scale, s.light_angle);
@@ -546,12 +593,28 @@ pub fn prepare(app: &mut App, body: Capsule, pill: Option<(Capsule, f32)>, shade
     };
     let radius = body.radius * scale;
     let mut rect = px(body);
-    let flare = if style == NotchStyle::Docked { (crate::notch::FLARE * scale).min(rect[3] * 0.8) } else { 0.0 };
+    let flare = if style == NotchStyle::Docked && side == crate::notch::SideEdge::None {
+        (crate::notch::FLARE * scale).min(rect[3] * 0.8)
+    } else {
+        0.0
+    };
     if style != NotchStyle::Floating {
-        // Runs off the top of the screen, so those corners are square.
         let extra = radius + 20.0 * scale;
-        rect[1] -= extra;
-        rect[3] += extra;
+        match side {
+            crate::notch::SideEdge::Left => {
+                rect[0] -= extra;
+                rect[2] += extra;
+            }
+            crate::notch::SideEdge::Right => {
+                rect[2] += extra;
+            }
+            crate::notch::SideEdge::None if pos_y <= 0.05 => {
+                // Runs off the top of the screen, so those corners are square.
+                rect[1] -= extra;
+                rect[3] += extra;
+            }
+            crate::notch::SideEdge::None => {}
+        }
     }
     p.push_shape(rect, radius, lift, flare);
     if let Some((capsule, shown)) = pill {
@@ -575,8 +638,15 @@ pub fn prepare(app: &mut App, body: Capsule, pill: Option<(Capsule, f32)>, shade
         p.tex_origin = origin;
         // Nothing real lies beyond the screen's edges.
         let u = |screen_x: i32| (screen_x - region.left) as f32 / texture.w as f32;
+        let v = |screen_y: i32| (screen_y - region.top) as f32 / texture.h as f32;
         let half = 0.5 / texture.w as f32;
-        p.valid = [u(m.left.max(region.left)) + half, (MARGIN as f32 + 0.5) / texture.h as f32, u(m.right.min(region.right)) - half, 1.0];
+        let half_v = 0.5 / texture.h as f32;
+        p.valid = [
+            u(m.left.max(region.left)) + half,
+            v(m.top.max(region.top)) + half_v,
+            u(m.right.min(region.right)) - half,
+            v(m.bottom.min(region.bottom)) - half_v,
+        ];
     }
 
     let (w, h) = (w.max(1) as u32, h.max(1) as u32);

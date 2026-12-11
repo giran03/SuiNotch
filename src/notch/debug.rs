@@ -105,3 +105,14 @@ pub fn volume_hud(app: &mut App) {
 pub fn notification(app: &mut App) {
     notice(app, "Test notification: SuiNotch is ready");
 }
+
+pub fn preview_page(app: &mut App, page: Page) {
+    if app.cfg.page_shown(page.key()) {
+        app.notch.page = page;
+        if let Some(i) = Notch::pages(&app.cfg).iter().position(|&p| p == page) {
+            app.notch.page_pos.set(i as f32);
+        }
+    }
+    expand(app);
+    reset_hits(app);
+}
